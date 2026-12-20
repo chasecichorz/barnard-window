@@ -23,7 +23,16 @@ The window, from top to bottom (Tab moves between them, like Barnard):
 
 Usage:
   sona-barnard          open the window
+  sona-barnard --server HOST[:PORT] [--username NAME] [--channel CHANNEL]
+                        open the window and connect to that server (added
+                        to the list if it is not there), as NAME when no
+                        name is set in Settings, and go into CHANNEL (a
+                        name, or a path such as Games/Poker). With the
+                        window open already, that window does it.
   sona-barnard --help   this text
+
+Sona Manager's "Talk to a Sona helper by voice" (Get Support) uses
+--server sonalinux.com --channel Support.
 """
 
 __version__ = "2.0"
@@ -238,6 +247,36 @@ def parse_address(raw):
     if ":" in raw:
         return raw, None      # a bare IPv6 address
     return raw, None
+
+
+def parse_options(argv):
+    """The command line's options: a dict, or a ValueError saying what is
+    wrong with it."""
+    names = {"--server": "server", "--username": "username", "--channel": "channel"}
+    got = {}
+    args = list(argv)
+    while args:
+        arg = args.pop(0)
+        key, eq, value = arg.partition("=")
+        if key not in names:
+            raise ValueError(f"unknown option {arg}")
+        if not eq:
+            if not args:
+                raise ValueError(f"{arg} needs a value")
+            value = args.pop(0)
+        value = value.strip()
+        if not value:
+            raise ValueError(f"{key} needs a value")
+        got[names[key]] = value
+    if ("username" in got or "channel" in got) and "server" not in got:
+        raise ValueError("--username and --channel go with --server")
+    if "server" in got:
+        host, _, port = got["server"].rpartition(":")
+        if host and port.isdigit():
+            got["host"], got["port"] = host.strip("[]"), int(port)
+        else:
+            got["host"], got["port"] = got["server"], DEFAULT_PORT
+    return got
 
 
 def default_username():
@@ -633,7 +672,7 @@ def plural(n, one, many):
 def run_gui():
     import gi
     gi.require_version("Gtk", "3.0")
-    from gi.repository import Gtk, Gdk, GLib, GObject
+    from gi.repository import Gtk, Gdk, Gio, GLib, GObject
     gi.require_version("Atk", "1.0")
     from gi.repository import Atk
 
@@ -661,6 +700,8 @@ def run_gui():
             self.pending_toml = {}        # settings to write when Barnard stops
             self.restart_after_stop = None
             self.quitting = False
+            self.start_username = ""     # --username: the name when none is set
+            self.start_channel = ""      # --channel: where to go once connected
 
             accel = Gtk.AccelGroup()
             self.add_accel_group(accel)
@@ -813,6 +854,37 @@ def run_gui():
                              "It is left as it is until you add a server.")
             if self.prefs.get("auto_connect") and self.prefs.get("last_server") in self.servers:
                 GLib.idle_add(lambda: self.connect_server(self.prefs["last_server"]) and False)
+
+        def open_server(self, options):
+            """--server, --username and --channel: connect there and go into
+            the channel. The server is added to the list when it is not in
+            it; when Sona Chat is on it already, it only changes channel."""
+            host, port = options["host"], options["port"]
+            name = next((n for n, s in self.servers.items()
+                         if s["address"].lower() == host.lower() and s["port"] == port), None)
+            if name is None:
+                if self.servers_error:
+                    self.log_add(f"{host} could not be added: the server list could not be read.")
+                    return
+                name = SONA_SERVER_NAME if f"{host}:{port}".lower() == SONA_SERVER.lower() else host
+                while name in self.servers:
+                    name += " (2)"
+                servers = dict(self.servers)
+                servers[name] = {"name": name, "address": host, "port": port,
+                                 "password": "", "insecure": False}
+                if not self.write_servers(servers):
+                    return
+                self.servers = servers
+                self.refresh_servers(focus_name=name)
+                self.log_add(f"{name} is added to your servers.", speak=False)
+            self.start_username = options.get("username", "")
+            channel = options.get("channel", "")
+            if self.engine.running and name == self.server_name:
+                if channel:
+                    self.command("join " + channel)
+                return
+            self.start_channel = channel
+            self.connect_server(name)
 
         # ---------- building ----------
         def heading(self, text):
@@ -1172,7 +1244,11 @@ def run_gui():
             if s["insecure"]:
                 args.append("-insecure")
             if not toml_get(cfg, "username"):
-                args += ["-username", default_username()]
+                args += ["-username", self.start_username or default_username()]
+            if self.start_channel:
+                # Once, at this connection (Sona Chat's -channel).
+                args += ["-channel", self.start_channel]
+                self.start_channel = ""
             if os.path.exists(CERT_FILE) and not toml_get(cfg, "certificate"):
                 args += ["-certificate", CERT_FILE]
             args += ["--buffers", "16"]
@@ -2218,8 +2294,10 @@ def run_gui():
 
     class BarnardApp(Gtk.Application):
         def __init__(self):
-            # One window only: starting it again brings the window forward.
-            super().__init__(application_id="org.sona.Barnard")
+            # One window only: starting it again brings the window forward,
+            # and gives it the new command line's options.
+            super().__init__(application_id="org.sona.Barnard",
+                             flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
             self.window = None
 
         def do_activate(self):
@@ -2228,15 +2306,28 @@ def run_gui():
                 self.window.show_all()
             self.window.present()
 
+        def do_command_line(self, command_line):
+            try:
+                options = parse_options(command_line.get_arguments()[1:])
+            except ValueError as e:
+                command_line.printerr(f"sona-barnard: {e}\n")
+                return 2
+            self.activate()
+            if options.get("server"):
+                self.window.open_server(options)
+            return 0
+
     app = BarnardApp()
-    return app.run([sys.argv[0]])
+    return app.run(sys.argv)
 
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
         print(__doc__)
         sys.exit(0)
-    if len(sys.argv) > 1:
-        print(__doc__)
+    try:
+        parse_options(sys.argv[1:])
+    except ValueError as e:
+        print(f"sona-barnard: {e}. sona-barnard --help says how to use it.", file=sys.stderr)
         sys.exit(2)
     sys.exit(run_gui())
