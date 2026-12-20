@@ -67,7 +67,9 @@ JITTER_CHOICES = [0, 20, 40, 60]
 HELP_TEXT = """Barnard keyboard help
 
 Barnard is a client for Mumble voice chat. This window runs Barnard for
-you and reads out what it says.
+you and reads out what it says. Barnard's own sounds play as in the
+terminal (someone joins or leaves, a message, transmit on and off);
+Settings, Event sounds turns them off or on.
 
 Like Barnard, the window has views. Tab moves to the next one.
   Servers: the servers you saved (the same list as barnard-ui).
