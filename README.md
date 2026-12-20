@@ -1,12 +1,15 @@
-# Barnard window
+# Sona Chat window
 
-Mumble voice chat in a window made for screen readers: Barnard without the terminal.
+Sona Chat: Mumble voice chat in a window made for screen readers, Barnard without the terminal.
+In Sona's menu it is Sona Chat (`sona-chat`, also `sona-barnard`). It drives Chase's Sona Chat
+(github.com/chasecichorz/sona-chat), Barnard with Sona's additions such as channel passwords:
+a password question is typed hidden. Sona's own server, Sona Community, is put in the server
+list once, the first time (`SONA_CHAT_SERVER=HOST:PORT` names another).
 
 [Barnard](https://git.stormux.org/storm/barnard) is a Mumble client for
 the terminal, made for blind people. This window (`sona-barnard`) runs
 Barnard itself on a terminal it keeps hidden and talks to it through
-Barnard's control link (`--gui-fd`), which Sona Linux adds with its
-`barnard-gui.patch`. Barnard still does the connection, the sound, its
+its control link (`--gui-fd`, `gui.go` in Sona Chat). Barnard still does the connection, the sound, its
 settings in `~/.barnard.toml` (including "Remember transmission state") and
 its actions menu. The window shows the saved servers (the same list as
 barnard-ui, `~/.config/barnard/servers.conf`), Barnard's channels and

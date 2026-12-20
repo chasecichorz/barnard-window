@@ -1,10 +1,10 @@
 [Desktop Entry]
 Type=Application
-Name=Barnard
+Name=Sona Chat
 GenericName=Mumble voice chat
-Comment=Talk with people on Mumble servers, in a window made for screen readers
+Comment=Mumble voice chat made for screen readers: the Sona community and any Mumble server
 Exec=sona-barnard
 Icon=audio-input-microphone
 Terminal=false
 Categories=Network;Chat;AudioVideo;Audio;
-Keywords=barnard;mumble;voice chat;talk;murmur;
+Keywords=sona chat;barnard;mumble;voice chat;talk;murmur;sona voice chat;

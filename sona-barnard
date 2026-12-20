@@ -1,10 +1,11 @@
 #!/usr/bin/python3
-"""Barnard for Sona: Mumble voice chat in a window made for screen readers.
+"""Sona Chat: Mumble voice chat in a window made for screen readers.
 
-Barnard (git.stormux.org/storm/barnard) is a Mumble client for the
-terminal, made for blind people. This window runs Barnard itself, on a
-terminal it keeps hidden, and talks to it through Barnard's control link
-(--gui-fd, added by Sona's barnard-gui.patch). Barnard still does the
+Sona Chat (github.com/chasecichorz/sona-chat) is Barnard
+(git.stormux.org/storm/barnard), the Mumble client for the terminal made
+for blind people, with Sona's additions. This window runs it on a
+terminal it keeps hidden, and talks to it through its control link
+(--gui-fd, gui.go). Barnard still does the
 talking: the connection, the sound, its settings in ~/.barnard.toml
 (including "Remember transmission state") and its actions menu. The
 window shows what Barnard shows, and the screen reader reads what Barnard
@@ -25,7 +26,7 @@ Usage:
   sona-barnard --help   this text
 """
 
-__version__ = "1.0"
+__version__ = "2.0"
 
 import fcntl
 import json
@@ -57,6 +58,10 @@ ENGINE = os.environ.get("SONA_BARNARD_BIN", "barnard")
 EXTRA_ARGS = shlex.split(os.environ.get("SONA_BARNARD_EXTRA_ARGS", ""))
 
 DEFAULT_PORT = 64738
+# Sona's own Mumble server, put in the server list once, the first time
+# (see add_sona_server). SONA_CHAT_SERVER=HOST:PORT names another one.
+SONA_SERVER_NAME = "Sona Community"
+SONA_SERVER = os.environ.get("SONA_CHAT_SERVER", "sonalinux.com:64738")
 PROTOCOL_VERSION = 1
 
 DRIVERS = [("", "Automatic"), ("pipewire", "PipeWire"), ("pulse", "PulseAudio"),
@@ -64,25 +69,24 @@ DRIVERS = [("", "Automatic"), ("pipewire", "PipeWire"), ("pulse", "PulseAudio"),
 PACKET_CHOICES = [10, 20, 40, 60]
 JITTER_CHOICES = [0, 20, 40, 60]
 
-HELP_TEXT = """Barnard keyboard help
+HELP_TEXT = """Sona Chat keyboard help
 
-Barnard is a client for Mumble voice chat. This window runs Barnard for
-you and reads out what it says. Barnard's own sounds play as in the
-terminal (someone joins or leaves, a message, transmit on and off);
-Settings, Event sounds turns them off or on.
+Sona Chat is a client for Mumble voice chat, based on Barnard. It reads
+out what is said. Its event sounds (someone joins or leaves, a message,
+transmit on and off) can be turned off or on in Settings, Event sounds.
 
-Like Barnard, the window has views. Tab moves to the next one.
+Like Sona Chat, the window has views. Tab moves to the next one.
   Servers: the servers you saved (the same list as barnard-ui).
-  Channels and people: Barnard's list of the server.
-  Log: everything Barnard says. New lines are also spoken.
+  Channels and people: Sona Chat's list of the server.
+  Log: everything Sona Chat says. New lines are also spoken.
   Message box: write to your channel, or to one person.
 F10 opens the menus; every action is in them. The Menu key, Shift+F10 or
-a right click on a line opens Barnard's actions menu for that line (what
-F10 does in Barnard itself).
+a right click on a line opens Sona Chat's actions menu for that line (what
+F10 does in Sona Chat itself).
 
-Anywhere in the window, with Barnard's own keys:
+Anywhere in the window, with Sona Chat's keys:
   Control+T: transmit on or off (talk). With Remember transmission state
-    on (Settings), Barnard starts the next time as you left it.
+    on (Settings), Sona Chat starts the next time as you left it.
   Alt+M: mute or unmute yourself. Alt+D: deafen or undeafen yourself.
   F9: noise suppression on or off. F12: automatic gain control on or off.
   Control+R: record on or off (the server must allow it).
@@ -95,23 +99,23 @@ In the Servers list:
   Enter: connect to this server, or disconnect if you are connected.
   Insert or Control+N: add a server. F2: change it. Delete: remove it.
 
-In the Channels and people list (Barnard's keys):
+In the Channels and people list (Sona Chat's keys):
   Enter on a channel: go there.
   Enter on a person: write private messages to them. Enter again on
     them, or Escape in the message box, writes to the channel again.
   Left and Right arrows: volume down or up for the person, or for
-  everyone in the channel. Barnard can change a person's volume once
+  everyone in the channel. Sona Chat can change a person's volume once
   they have spoken.
   Backspace: back to 100 percent, unmuted.
   M: mute or unmute the person or the channel, only for you. On your own
     line, M mutes your microphone.
-  Menu key or Shift+F10: Barnard's actions menu for the line: comments,
+  Menu key or Shift+F10: Sona Chat's actions menu for the line: comments,
   statistics, moving people, and for administrators kick, ban, mute,
   channels, the ban list and the access lists. Actions you may not do are
   left out. Some ask a question; answer it in the box that opens.
 
 Message box:
-  Enter sends. A line that starts with a slash is a Barnard command, for
+  Enter sends. A line that starts with a slash is a Sona Chat command, for
   example /admin kick Name reason.
 """
 
@@ -237,7 +241,7 @@ def parse_address(raw):
 
 
 def default_username():
-    """The name barnard-ui gives Barnard when .barnard.toml has none."""
+    """The name barnard-ui gives Sona Chat when .barnard.toml has none."""
     user = os.environ.get("USER", "")
     host = socket.gethostname()
     if user and host:
@@ -257,7 +261,7 @@ def server_text(s, state=""):
 # ---------- Barnard's own settings (~/.barnard.toml) ----------
 
 def read_toml():
-    """Barnard's settings, or {} if there are none yet, or None if unreadable."""
+    """Sona Chat's settings, or {} if there are none yet, or None if unreadable."""
     try:
         import tomllib
     except ImportError:
@@ -273,7 +277,7 @@ def read_toml():
 
 
 def toml_get(data, key, default=None):
-    """Barnard reads its settings without minding upper and lower case."""
+    """Sona Chat reads its settings without minding upper and lower case."""
     for k, v in (data or {}).items():
         if k.lower() == key.lower() and not isinstance(v, (dict, list)):
             return v
@@ -294,8 +298,8 @@ def toml_value(v):
 
 
 def toml_set(values):
-    """Change top-level settings in ~/.barnard.toml; None removes one (Barnard
-    then uses its default). Only while Barnard is not running: Barnard writes
+    """Change top-level settings in ~/.barnard.toml; None removes one (Sona Chat
+    then uses its default). Only while Sona Chat is not running: Sona Chat writes
     the whole file again from what it read when it started."""
     try:
         with open(BARNARD_TOML, encoding="utf-8") as f:
@@ -358,7 +362,7 @@ def session_log_path(server_name):
 
 
 def list_devices(driver):
-    """Barnard's list of sound devices: (outputs, inputs)."""
+    """Sona Chat's list of sound devices: (outputs, inputs)."""
     env = dict(os.environ)
     if driver:
         env["ALSOFT_DRIVERS"] = driver
@@ -383,7 +387,7 @@ def list_devices(driver):
 # ---------- the window's own settings ----------
 
 PREF_DEFAULTS = {"speak_lines": True, "audio_interval": 10, "jitter_buffer": 40,
-                 "last_server": "", "auto_connect": False}
+                 "last_server": "", "auto_connect": False, "sona_server_added": False}
 
 
 def read_prefs():
@@ -412,7 +416,7 @@ def save_prefs(prefs):
 # ---------- Barnard itself ----------
 
 class Engine:
-    """Barnard running on a hidden terminal, and the line-by-line talk with
+    """Sona Chat running on a hidden terminal, and the line-by-line talk with
     it over its control link. Lives on the GTK main loop."""
 
     def __init__(self, GLib, on_message, on_exit):
@@ -468,7 +472,7 @@ class Engine:
             err.close()
             self.remove_password_file()
             self.proc = None
-            raise RuntimeError(f"Barnard could not be started: {e.strerror}") from e
+            raise RuntimeError(f"Sona Chat could not be started: {e.strerror}") from e
         err.close()
         theirs.close()
         os.close(slave)
@@ -481,7 +485,7 @@ class Engine:
                         "pty": self.GLib.io_add_watch(master, cond, self.drain)}
 
     def drain(self, fd, cond):
-        """Barnard's screen goes nowhere; it is read so Barnard never waits."""
+        """Sona Chat's screen goes nowhere; it is read so Sona Chat never waits."""
         try:
             while os.read(fd, 65536):
                 pass
@@ -517,7 +521,7 @@ class Engine:
         return True
 
     def send(self, command):
-        """One command line to Barnard. Line breaks would start a new
+        """One command line to Sona Chat. Line breaks would start a new
         command, so they become spaces."""
         if self.sock is None:
             return False
@@ -554,7 +558,7 @@ class Engine:
         return False
 
     def kill(self):
-        """Only our own Barnard process is ever touched."""
+        """Only our own Sona Chat process is ever touched."""
         if self.proc is None or self.proc.poll() is not None:
             return
         self.proc.terminate()
@@ -565,7 +569,7 @@ class Engine:
             self.proc.wait(3)
 
     def stop(self, wait=4.0):
-        """Ask Barnard to quit (it leaves the server and keeps its settings);
+        """Ask Sona Chat to quit (it leaves the server and keeps its settings);
         stop it if it does not. on_exit is called afterwards."""
         if self.proc is None:
             return
@@ -601,7 +605,7 @@ class Engine:
 
 
 def friendly_error(error):
-    """Barnard's last words, in plain English where we know them."""
+    """Sona Chat's last words, in plain English where we know them."""
     last = error.strip().splitlines()[-1] if error.strip() else ""
     low = last.lower()
     if "x509" in low or "certificate" in low:
@@ -616,7 +620,7 @@ def friendly_error(error):
     if "password" in low:
         return f"The server did not accept the password: {last}"
     if "openal" in low or "audio" in low or "device" in low:
-        return f"Barnard could not open the sound device: {last}. Try another one in Settings."
+        return f"Sona Chat could not open the sound device: {last}. Try another one in Settings."
     return last
 
 
@@ -635,7 +639,7 @@ def run_gui():
 
     class BarnardWindow(Gtk.ApplicationWindow):
         def __init__(self, app):
-            super().__init__(application=app, title="Barnard")
+            super().__init__(application=app, title="Sona Chat")
             self.set_default_size(680, 760)
             self.announce_ok = "announcement" in GObject.signal_list_names(Atk.Object)
             self.prefs = read_prefs()
@@ -799,6 +803,7 @@ def run_gui():
 
             self.engine = Engine(GLib, self.on_message, self.on_engine_exit)
             self.reload_servers()
+            self.add_sona_server()
             self.refresh_servers(take_focus=True, focus_name=self.prefs.get("last_server"))
             self.refresh_tree()
             self.update_status()
@@ -967,7 +972,7 @@ def run_gui():
             kind = msg.get("t")
             if kind == "hello":
                 if msg.get("version") != PROTOCOL_VERSION:
-                    self.log_add("This Barnard talks a different version of the window's language; "
+                    self.log_add("This Sona Chat talks a different version of the window's language; "
                                  "some things may not work.")
                 self.engine.send("refresh")
             elif kind == "line":
@@ -982,7 +987,7 @@ def run_gui():
             elif kind == "menu":
                 self.on_menu(msg)
             elif kind == "prompt":
-                GLib.idle_add(self.ask_prompt, str(msg.get("label", "")))
+                GLib.idle_add(self.ask_prompt, str(msg.get("label", "")), bool(msg.get("secret")))
 
         def on_line(self, text, when):
             name = self.state.get("name") or ""
@@ -1012,7 +1017,7 @@ def run_gui():
                     GLib.timeout_add(700, self.say_who_is_here)
                 self.refresh_servers()
             elif was and not now:
-                self.log_add("Barnard tries again every 15 seconds. Disconnect stops it.",
+                self.log_add("Sona Chat tries again every 15 seconds. Disconnect stops it.",
                              speak=False)
                 self.refresh_servers()
             if now and was:
@@ -1062,9 +1067,9 @@ def run_gui():
             if asked:
                 self.log_add(f"Disconnected from {name}.")
             elif code == 0 and not error:
-                self.log_add(f"Barnard closed the connection to {name}.")
+                self.log_add(f"Sona Chat closed the connection to {name}.")
             else:
-                reason = friendly_error(error) or f"Barnard stopped (exit code {code})."
+                reason = friendly_error(error) or f"Sona Chat stopped (exit code {code})."
                 verb = "Lost" if was_connected else "Could not connect to"
                 self.log_add(f"{verb} {name}. {reason}")
             if self.restart_after_stop:
@@ -1080,6 +1085,27 @@ def run_gui():
                 self.servers = {}
                 self.servers_error = str(e)
 
+        def add_sona_server(self):
+            """Sona's own server goes in the list once, the first time, so
+            there is somewhere to talk with nothing to set up. Removed later,
+            it stays removed; a list that holds it already is left alone."""
+            if self.prefs.get("sona_server_added") or self.servers_error:
+                return
+            host, _, port = SONA_SERVER.rpartition(":")
+            if not host or not port.isdigit():
+                host, port = SONA_SERVER, str(DEFAULT_PORT)
+            if not any(s["address"].lower() == host.lower() for s in self.servers.values()):
+                servers = dict(self.servers)
+                servers[SONA_SERVER_NAME] = {"name": SONA_SERVER_NAME, "address": host,
+                                             "port": int(port), "password": "", "insecure": False}
+                if not self.write_servers(servers):
+                    return
+                self.servers = servers
+                if not self.prefs.get("last_server"):
+                    self.prefs["last_server"] = SONA_SERVER_NAME
+            self.prefs["sona_server_added"] = True
+            save_prefs(self.prefs)
+
         def refresh_servers(self, take_focus=False, focus_name=None):
             lb = self.server_list
             had_focus = lb.has_focus() or any(r.has_focus() for r in lb.get_children())
@@ -1087,7 +1113,8 @@ def run_gui():
             for child in lb.get_children():
                 lb.remove(child)
             target = None
-            for name in sorted(self.servers):
+            # Sona's own server first, then the rest by name.
+            for name in sorted(self.servers, key=lambda n: (n != SONA_SERVER_NAME, n)):
                 state = ""
                 if name == self.server_name:
                     state = "connected" if self.state.get("connected") else (
@@ -1436,7 +1463,7 @@ def run_gui():
                     if action == "down" and old == 0:
                         self.speak("Already 0 percent.")
                     else:
-                        self.speak("Barnard can change a person's volume once they have spoken.")
+                        self.speak("Sona Chat can change a person's volume once they have spoken.")
             return False
 
         def tree_actions(self):
@@ -1479,7 +1506,7 @@ def run_gui():
                 if time.monotonic() - self.menu_wanted < 3:
                     return True
                 self.menu_wanted = 0
-                self.speak("Barnard did not send its actions menu.")
+                self.speak("Sona Chat did not send its actions menu.")
                 return False
             self.menu_wanted = 0
             data = self.menu_data
@@ -1519,10 +1546,11 @@ def run_gui():
             self.command("menuclose", quiet=True)
             return False
 
-        def ask_prompt(self, label):
-            """An action asks for text (a reason, a name): answer it here."""
+        def ask_prompt(self, label, secret=False):
+            """An action asks for text (a reason, a name): answer it here.
+            secret: a password, typed hidden, and never put in the log."""
             self.prompt_open = True
-            d = Gtk.Dialog(title="Barnard asks", transient_for=self, modal=True)
+            d = Gtk.Dialog(title="Sona Chat asks", transient_for=self, modal=True)
             d.add_button("_Cancel", Gtk.ResponseType.CANCEL)
             d.add_button("_OK", Gtk.ResponseType.OK)
             d.set_default_response(Gtk.ResponseType.OK)
@@ -1534,6 +1562,9 @@ def run_gui():
             e = Gtk.Entry()
             e.set_activates_default(True)
             e.get_accessible().set_name(label)
+            if secret:
+                e.set_visibility(False)
+                e.set_input_purpose(Gtk.InputPurpose.PASSWORD)
             lab.set_mnemonic_widget(e)
             box.pack_start(lab, False, False, 0)
             box.pack_start(e, False, False, 0)
@@ -1563,7 +1594,7 @@ def run_gui():
                 return
             cfg = read_toml()
             if cfg is None:
-                self.speak("Barnard's settings file could not be read.")
+                self.speak("Sona Chat's settings file could not be read.")
                 return
             on = not bool(toml_get(cfg, "remembertransmissionstate", False))
             self.write_toml({"RememberTransmissionState": on})
@@ -1648,7 +1679,7 @@ def run_gui():
                 if not text.startswith("/"):
                     self.speak("Sent.")
             else:
-                self.speak("Barnard did not take the message.")
+                self.speak("Sona Chat did not take the message.")
 
         def on_entry_key(self, widget, event):
             if Gdk.keyval_name(event.keyval) == "Escape" and self.state.get("pm_session") is not None:
@@ -1658,7 +1689,7 @@ def run_gui():
 
         # ---------- settings ----------
         def write_toml(self, values):
-            """Barnard rewrites its whole settings file while it runs, so
+            """Sona Chat rewrites its whole settings file while it runs, so
             changes wait until it stops."""
             if self.engine.running:
                 self.pending_toml.update(values)
@@ -1666,7 +1697,7 @@ def run_gui():
             try:
                 toml_set(values)
             except OSError as e:
-                self.log_add(f"Barnard's settings could not be saved: {e.strerror}")
+                self.log_add(f"Sona Chat's settings could not be saved: {e.strerror}")
             return True
 
         def apply_pending_toml(self):
@@ -1674,15 +1705,15 @@ def run_gui():
             try:
                 toml_set(values)
             except OSError as e:
-                self.log_add(f"Barnard's settings could not be saved: {e.strerror}")
+                self.log_add(f"Sona Chat's settings could not be saved: {e.strerror}")
 
         def show_settings(self):
             cfg = read_toml()
             if cfg is None:
-                self.log_add("Barnard's settings file (.barnard.toml) could not be read, so it is left as it is.")
+                self.log_add("Sona Chat's settings file (.barnard.toml) could not be read, so it is left as it is.")
                 return
             running = self.engine.running
-            d = Gtk.Dialog(title="Barnard Settings", transient_for=self, modal=True)
+            d = Gtk.Dialog(title="Sona Chat Settings", transient_for=self, modal=True)
             d.add_button("_Cancel", Gtk.ResponseType.CANCEL)
             d.add_button("_Save", Gtk.ResponseType.OK)
             d.set_default_response(Gtk.ResponseType.OK)
@@ -1935,7 +1966,7 @@ def run_gui():
                 return
             try:
                 if os.path.exists(CERT_FILE) and os.path.samefile(path, CERT_FILE):
-                    self.message("That is already Barnard's certificate.")
+                    self.message("That is already Sona Chat's certificate.")
                     return
                 with open(path, "rb") as f:
                     data = f.read()
@@ -2069,10 +2100,12 @@ def run_gui():
             self.show_text("Keyboard Help", HELP_TEXT)
 
         def show_about(self):
-            self.message(f"Barnard for Sona {__version__}",
-                         "This window runs Barnard, the Mumble client for screen reader users by "
-                         "Storm Dragon, Chris Brannon, Brandon McGinty-Carroll, Tim Cooper and others "
-                         "(git.stormux.org/storm/barnard, GPL version 2), with Sona's control link.")
+            self.message(f"Sona Chat {__version__}",
+                         "Sona Chat is Mumble voice chat made for screen readers. It is based on "
+                         "Barnard, the Mumble client for screen reader users by Storm Dragon, "
+                         "Chris Brannon, Brandon McGinty-Carroll, Tim Cooper and others "
+                         "(git.stormux.org/storm/barnard, GPL version 2). The window is by Kevin "
+                         "for Sona; Sona Chat's own code is at github.com/chasecichorz/sona-chat.")
 
         # ---------- menus on lines ----------
         def server_menu(self, event):
