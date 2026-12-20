@@ -1,0 +1,2207 @@
+#!/usr/bin/python3
+"""Barnard for Sona: Mumble voice chat in a window made for screen readers.
+
+Barnard (git.stormux.org/storm/barnard) is a Mumble client for the
+terminal, made for blind people. This window runs Barnard itself, on a
+terminal it keeps hidden, and talks to it through Barnard's control link
+(--gui-fd, added by Sona's barnard-gui.patch). Barnard still does the
+talking: the connection, the sound, its settings in ~/.barnard.toml
+(including "Remember transmission state") and its actions menu. The
+window shows what Barnard shows, and the screen reader reads what Barnard
+says: who connects, joins, leaves, writes, mutes or records.
+
+The window, from top to bottom (Tab moves between them, like Barnard):
+  Servers: the servers you saved, the same list as barnard-ui's
+    (~/.config/barnard/servers.conf). Enter connects or disconnects.
+  Channels and people: Barnard's list. Enter on a channel goes there,
+    Enter on a person chooses them for private messages. Left and Right
+    change a person's or a channel's volume, Backspace resets it, M mutes.
+    The Menu key or Shift+F10 opens Barnard's actions menu for the line.
+  Log: everything Barnard says, which is also spoken.
+  Message box: Enter sends to your channel, or to the person chosen.
+
+Usage:
+  sona-barnard          open the window
+  sona-barnard --help   this text
+"""
+
+__version__ = "1.0"
+
+import fcntl
+import json
+import os
+import re
+import shlex
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+
+HOME = os.path.expanduser("~")
+BARNARD_DIR = os.path.join(HOME, ".config", "barnard")
+SERVER_FILE = os.path.join(BARNARD_DIR, "servers.conf")
+CERT_FILE = os.path.join(BARNARD_DIR, "barnard.pem")
+LOG_PREFS_FILE = os.path.join(BARNARD_DIR, "logging.conf")
+BARNARD_TOML = os.path.join(HOME, ".barnard.toml")
+LOG_DIR = os.path.join(HOME, "barnard-logs")
+CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "sona")
+PREFS_FILE = os.path.join(CONFIG_DIR, "barnard.json")
+CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "sona-barnard")
+
+# The Barnard program (the package sets this). SONA_BARNARD_EXTRA_ARGS is
+# for tests, for example "--tone-test", which needs no sound card.
+ENGINE = os.environ.get("SONA_BARNARD_BIN", "barnard")
+EXTRA_ARGS = shlex.split(os.environ.get("SONA_BARNARD_EXTRA_ARGS", ""))
+
+DEFAULT_PORT = 64738
+PROTOCOL_VERSION = 1
+
+DRIVERS = [("", "Automatic"), ("pipewire", "PipeWire"), ("pulse", "PulseAudio"),
+           ("alsa", "ALSA"), ("jack", "JACK")]
+PACKET_CHOICES = [10, 20, 40, 60]
+JITTER_CHOICES = [0, 20, 40, 60]
+
+HELP_TEXT = """Barnard keyboard help
+
+Barnard is a client for Mumble voice chat. This window runs Barnard for
+you and reads out what it says.
+
+Like Barnard, the window has views. Tab moves to the next one.
+  Servers: the servers you saved (the same list as barnard-ui).
+  Channels and people: Barnard's list of the server.
+  Log: everything Barnard says. New lines are also spoken.
+  Message box: write to your channel, or to one person.
+F10 opens the menus; every action is in them. The Menu key, Shift+F10 or
+a right click on a line opens Barnard's actions menu for that line (what
+F10 does in Barnard itself).
+
+Anywhere in the window, with Barnard's own keys:
+  Control+T: transmit on or off (talk). With Remember transmission state
+    on (Settings), Barnard starts the next time as you left it.
+  Alt+M: mute or unmute yourself. Alt+D: deafen or undeafen yourself.
+  F9: noise suppression on or off. F12: automatic gain control on or off.
+  Control+R: record on or off (the server must allow it).
+  Control+Shift+Up and Control+Shift+Down: microphone level up or down.
+  Control+L: clear the log. Control+I: say where you are.
+  Control+Comma: settings. F1: this help.
+  Control+Q: quit (you leave the server).
+
+In the Servers list:
+  Enter: connect to this server, or disconnect if you are connected.
+  Insert or Control+N: add a server. F2: change it. Delete: remove it.
+
+In the Channels and people list (Barnard's keys):
+  Enter on a channel: go there.
+  Enter on a person: write private messages to them. Enter again on
+    them, or Escape in the message box, writes to the channel again.
+  Left and Right arrows: volume down or up for the person, or for
+  everyone in the channel. Barnard can change a person's volume once
+  they have spoken.
+  Backspace: back to 100 percent, unmuted.
+  M: mute or unmute the person or the channel, only for you. On your own
+    line, M mutes your microphone.
+  Menu key or Shift+F10: Barnard's actions menu for the line: comments,
+  statistics, moving people, and for administrators kick, ban, mute,
+  channels, the ban list and the access lists. Actions you may not do are
+  left out. Some ask a question; answer it in the box that opens.
+
+Message box:
+  Enter sends. A line that starts with a slash is a Barnard command, for
+  example /admin kick Name reason.
+"""
+
+
+# ---------- saved servers (barnard-ui's file) ----------
+
+class ServerFileError(Exception):
+    pass
+
+
+def load_servers():
+    """The servers in barnard-ui's list, read the way barnard-ui reads them.
+    Returns {name: server}. A file that cannot be read raises ServerFileError."""
+    servers = {}
+    try:
+        f = open(SERVER_FILE, encoding="utf-8")
+    except FileNotFoundError:
+        return servers
+    except OSError as e:
+        raise ServerFileError(e.strerror)
+    current = None
+    with f:
+        for number, raw in enumerate(f.read().splitlines(), 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                if current is not None:
+                    finish_server(servers, current, number)
+                if line[1:-1].strip().lower() != "server":
+                    raise ServerFileError(f"line {number}: unexpected section")
+                current = {"name": "", "address": "", "port": DEFAULT_PORT, "password": "", "insecure": False}
+                continue
+            if current is None:
+                raise ServerFileError(f"line {number}: a setting outside of a [server] section")
+            key, sep, value = raw.partition("=")
+            if not sep:
+                raise ServerFileError(f"line {number}: expected key = value")
+            key = key.strip().lower()
+            if key == "password":
+                if value[:1] in (" ", "\t"):
+                    value = value[1:]
+            else:
+                value = value.strip()
+            if key == "name":
+                current["name"] = value
+            elif key in ("address", "host"):
+                current["address"] = value
+            elif key == "port":
+                if not value.isdigit() or not 1 <= int(value) <= 65535:
+                    raise ServerFileError(f"line {number}: invalid port")
+                current["port"] = int(value)
+            elif key == "password":
+                current["password"] = value
+            elif key == "insecure":
+                current["insecure"] = value.strip().lower() in ("1", "true", "yes", "on")
+            else:
+                raise ServerFileError(f"line {number}: unknown setting {key}")
+        if current is not None:
+            finish_server(servers, current, number)
+    return servers
+
+
+def finish_server(servers, current, number):
+    if not current["name"]:
+        raise ServerFileError(f"near line {number}: a server without a name")
+    if not current["address"]:
+        raise ServerFileError(f"near line {number}: a server without an address")
+    servers[current["name"]] = current
+
+
+def write_private(path, text):
+    """Write a file only you can read, all at once."""
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def save_servers(servers):
+    """Write the list as barnard-ui writes it, so both can use it."""
+    out = ["# barnard-ui server list",
+           "# Passwords are stored only when provided; this file is written with mode 0600.", ""]
+    for name in sorted(servers):
+        s = servers[name]
+        for value in (s["name"], s["address"], s["password"]):
+            if "\n" in value or "\r" in value:
+                raise ValueError("A server setting cannot contain a line break.")
+        out += ["[server]", f"name = {s['name']}", f"address = {s['address']}", f"port = {s['port']}",
+                f"password = {s['password']}", f"insecure = {'true' if s['insecure'] else 'false'}", ""]
+    write_private(SERVER_FILE, "\n".join(out) + "\n")
+
+
+def format_address(address, port):
+    if ":" in address:
+        return f"[{address}]:{port}"
+    return f"{address}:{port}"
+
+
+def parse_address(raw):
+    """host, host:port or [ipv6]:port -> (host, port or None), or None."""
+    raw = raw.strip()
+    if not raw or any(c in raw for c in "\r\n "):
+        return None
+    m = re.fullmatch(r"\[([^\]]+)\](?::(\d+))?", raw)
+    if m:
+        return m.group(1), int(m.group(2)) if m.group(2) else None
+    m = re.fullmatch(r"([^:]+):(\d+)", raw)
+    if m:
+        return m.group(1), int(m.group(2))
+    if ":" in raw:
+        return raw, None      # a bare IPv6 address
+    return raw, None
+
+
+def default_username():
+    """The name barnard-ui gives Barnard when .barnard.toml has none."""
+    user = os.environ.get("USER", "")
+    host = socket.gethostname()
+    if user and host:
+        return f"{user}-{host}"
+    return user or host or "barnard"
+
+
+def server_text(s, state=""):
+    text = f"{s['name']}, {format_address(s['address'], s['port'])}"
+    if s.get("password"):
+        text += ", with password"
+    if state:
+        text += ", " + state
+    return text
+
+
+# ---------- Barnard's own settings (~/.barnard.toml) ----------
+
+def read_toml():
+    """Barnard's settings, or {} if there are none yet, or None if unreadable."""
+    try:
+        import tomllib
+    except ImportError:
+        return {}
+    try:
+        with open(BARNARD_TOML, "rb") as f:
+            data = tomllib.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        return None
+    return data
+
+
+def toml_get(data, key, default=None):
+    """Barnard reads its settings without minding upper and lower case."""
+    for k, v in (data or {}).items():
+        if k.lower() == key.lower() and not isinstance(v, (dict, list)):
+            return v
+    return default
+
+
+def toml_value(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, float):
+        return repr(round(v, 4))
+    if isinstance(v, int):
+        return str(v)
+    v = str(v)
+    if "'" not in v and "\n" not in v:
+        return f"'{v}'"
+    return json.dumps(v)
+
+
+def toml_set(values):
+    """Change top-level settings in ~/.barnard.toml; None removes one (Barnard
+    then uses its default). Only while Barnard is not running: Barnard writes
+    the whole file again from what it read when it started."""
+    try:
+        with open(BARNARD_TOML, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        mode = os.stat(BARNARD_TOML).st_mode & 0o777
+    except FileNotFoundError:
+        lines, mode = [], 0o600
+    top_end = next((i for i, l in enumerate(lines) if l.strip().startswith("[")), len(lines))
+    for key, value in values.items():
+        pattern = re.compile(r"\s*" + re.escape(key) + r"\s*=", re.IGNORECASE)
+        found = None
+        for i in range(top_end):
+            if pattern.match(lines[i]):
+                found = i
+                break
+        if value is None:
+            if found is not None:
+                del lines[found]
+                top_end -= 1
+            continue
+        line = f"{key} = {toml_value(value)}"
+        if found is not None:
+            lines[found] = line
+        else:
+            lines.insert(top_end, line)
+            top_end += 1
+    if top_end < len(lines) and top_end > 0 and lines[top_end - 1].strip():
+        lines.insert(top_end, "")
+    fd, tmp = tempfile.mkstemp(prefix=".barnard-", dir=HOME)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(tmp, mode)
+    os.replace(tmp, BARNARD_TOML)
+
+
+def load_logging_pref():
+    """barnard-ui's "save session logs" switch, shared with it."""
+    try:
+        with open(LOG_PREFS_FILE) as f:
+            for line in f:
+                key, sep, value = line.strip().partition("=")
+                if sep and key.strip().lower() == "savesessionlogs":
+                    return value.strip().lower() in ("1", "true", "yes", "on")
+    except OSError:
+        pass
+    return False
+
+
+def save_logging_pref(enabled):
+    write_private(LOG_PREFS_FILE, f"saveSessionLogs={1 if enabled else 0}\n")
+
+
+def session_log_path(server_name):
+    os.makedirs(LOG_DIR, mode=0o700, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", server_name)
+    path = os.path.join(LOG_DIR, f"{safe}-{time.strftime('%Y-%m-%d')}.log")
+    fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+    os.close(fd)
+    return path
+
+
+def list_devices(driver):
+    """Barnard's list of sound devices: (outputs, inputs)."""
+    env = dict(os.environ)
+    if driver:
+        env["ALSOFT_DRIVERS"] = driver
+    try:
+        out = subprocess.run([ENGINE, "-list_devices"], capture_output=True, text=True,
+                             timeout=8, env=env, stdin=subprocess.DEVNULL).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return [], []
+    outputs, inputs, current = [], [], None
+    for line in out.splitlines():
+        if line.startswith("All outputs:"):
+            current = outputs
+        elif line.startswith("Inputs:"):
+            current = inputs
+        elif line.startswith("no items for"):
+            continue
+        elif current is not None and line.strip():
+            current.append(line)
+    return outputs, inputs
+
+
+# ---------- the window's own settings ----------
+
+PREF_DEFAULTS = {"speak_lines": True, "audio_interval": 10, "jitter_buffer": 40,
+                 "last_server": "", "auto_connect": False}
+
+
+def read_prefs():
+    try:
+        with open(PREFS_FILE) as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, ValueError):
+        data = {}
+    prefs = dict(PREF_DEFAULTS)
+    for k, v in data.items():
+        if k in PREF_DEFAULTS and type(v) is type(PREF_DEFAULTS[k]):
+            prefs[k] = v
+    return prefs
+
+
+def save_prefs(prefs):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp = PREFS_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(prefs, f, indent=2)
+    os.replace(tmp, PREFS_FILE)
+
+
+# ---------- Barnard itself ----------
+
+class Engine:
+    """Barnard running on a hidden terminal, and the line-by-line talk with
+    it over its control link. Lives on the GTK main loop."""
+
+    def __init__(self, GLib, on_message, on_exit):
+        self.GLib = GLib
+        self.on_message = on_message
+        self.on_exit = on_exit         # on_exit(exit_code, error_text, asked_to_stop)
+        self.proc = None
+        self.sock = None
+        self.master = None
+        self.watches = {}
+        self.buf = b""
+        self.password_file = None
+        self.stopping = False
+        self.err_path = os.path.join(CACHE_DIR, "barnard-errors.log")
+
+    @property
+    def running(self):
+        return self.proc is not None
+
+    def start(self, args, password=""):
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        self.stopping = False
+        self.buf = b""
+        if password:
+            os.makedirs(BARNARD_DIR, mode=0o700, exist_ok=True)
+            fd, self.password_file = tempfile.mkstemp(prefix=".password-", dir=BARNARD_DIR)
+            with os.fdopen(fd, "w") as f:
+                f.write(password)
+            args = args + ["-password-file", self.password_file]
+        ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        master, slave = os.openpty()
+        # A roomy terminal, which nobody sees: Barnard draws its screen there.
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 160, 0, 0))
+        env = dict(os.environ, TERM="xterm")
+        err = open(self.err_path, "w")
+
+        def child_setup():
+            # Barnard's terminal library opens /dev/tty: the hidden terminal
+            # must be its controlling terminal.
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+        try:
+            self.proc = subprocess.Popen(
+                [ENGINE] + args + ["--gui-fd", str(theirs.fileno())] + EXTRA_ARGS,
+                stdin=slave, stdout=slave, stderr=err, env=env,
+                pass_fds=(theirs.fileno(),), preexec_fn=child_setup, close_fds=True)
+        except OSError as e:
+            for x in (ours, theirs):
+                x.close()
+            os.close(master)
+            os.close(slave)
+            err.close()
+            self.remove_password_file()
+            self.proc = None
+            raise RuntimeError(f"Barnard could not be started: {e.strerror}") from e
+        err.close()
+        theirs.close()
+        os.close(slave)
+        ours.setblocking(False)
+        self.sock = ours
+        self.master = master
+        os.set_blocking(master, False)
+        cond = self.GLib.IO_IN | self.GLib.IO_HUP | self.GLib.IO_ERR
+        self.watches = {"sock": self.GLib.io_add_watch(ours.fileno(), cond, self.readable),
+                        "pty": self.GLib.io_add_watch(master, cond, self.drain)}
+
+    def drain(self, fd, cond):
+        """Barnard's screen goes nowhere; it is read so Barnard never waits."""
+        try:
+            while os.read(fd, 65536):
+                pass
+        except BlockingIOError:
+            return True
+        except OSError:
+            pass
+        self.watches.pop("pty", None)
+        return False
+
+    def readable(self, fd, cond):
+        try:
+            data = self.sock.recv(65536)
+        except BlockingIOError:
+            return True
+        except OSError:
+            data = b""
+        if not data:
+            self.watches.pop("sock", None)
+            self.GLib.timeout_add(50, self.reap, time.monotonic() + 5)
+            return False
+        self.buf += data
+        while b"\n" in self.buf:
+            line, self.buf = self.buf.split(b"\n", 1)
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(msg, dict):
+                if msg.get("t") == "hello":
+                    self.remove_password_file()
+                self.on_message(msg)
+        return True
+
+    def send(self, command):
+        """One command line to Barnard. Line breaks would start a new
+        command, so they become spaces."""
+        if self.sock is None:
+            return False
+        data = (command.replace("\r", " ").replace("\n", " ") + "\n").encode()
+        try:
+            self.sock.setblocking(True)
+            self.sock.settimeout(2)
+            self.sock.sendall(data)
+            return True
+        except OSError:
+            return False
+        finally:
+            if self.sock is not None:
+                self.sock.setblocking(False)
+
+    def reap(self, deadline):
+        if self.proc is None:
+            return False
+        code = self.proc.poll()
+        if code is None and time.monotonic() < deadline:
+            return True
+        if code is None:
+            self.kill()
+            code = self.proc.poll()
+        self.cleanup()
+        try:
+            with open(self.err_path, errors="replace") as f:
+                error = f.read().strip()
+        except OSError:
+            error = ""
+        stopping = self.stopping
+        self.proc = None
+        self.on_exit(code, error, stopping)
+        return False
+
+    def kill(self):
+        """Only our own Barnard process is ever touched."""
+        if self.proc is None or self.proc.poll() is not None:
+            return
+        self.proc.terminate()
+        try:
+            self.proc.wait(3)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait(3)
+
+    def stop(self, wait=4.0):
+        """Ask Barnard to quit (it leaves the server and keeps its settings);
+        stop it if it does not. on_exit is called afterwards."""
+        if self.proc is None:
+            return
+        self.stopping = True
+        self.send("exit")
+        try:
+            self.proc.wait(wait)
+        except subprocess.TimeoutExpired:
+            self.kill()
+
+    def remove_password_file(self):
+        if self.password_file:
+            try:
+                os.unlink(self.password_file)
+            except OSError:
+                pass
+            self.password_file = None
+
+    def cleanup(self):
+        for w in self.watches.values():
+            self.GLib.source_remove(w)
+        self.watches = {}
+        if self.sock is not None:
+            self.sock.close()
+            self.sock = None
+        if self.master is not None:
+            try:
+                os.close(self.master)
+            except OSError:
+                pass
+            self.master = None
+        self.remove_password_file()
+
+
+def friendly_error(error):
+    """Barnard's last words, in plain English where we know them."""
+    last = error.strip().splitlines()[-1] if error.strip() else ""
+    low = last.lower()
+    if "x509" in low or "certificate" in low:
+        return (f"The server's certificate could not be checked ({last}). If you trust this "
+                "server, change it with F2 and turn on Skip the certificate check.")
+    if "connection refused" in low:
+        return "The server refused the connection. Check the address and port."
+    if "no such host" in low or "server misbehaving" in low:
+        return "The server's address was not found. Check the address."
+    if "i/o timeout" in low or "timeout" in low:
+        return "The server did not answer in time."
+    if "password" in low:
+        return f"The server did not accept the password: {last}"
+    if "openal" in low or "audio" in low or "device" in low:
+        return f"Barnard could not open the sound device: {last}. Try another one in Settings."
+    return last
+
+
+def plural(n, one, many):
+    return f"{n} {one if n == 1 else many}"
+
+
+# ---------- the window ----------
+
+def run_gui():
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk, Gdk, GLib, GObject
+    gi.require_version("Atk", "1.0")
+    from gi.repository import Atk
+
+    class BarnardWindow(Gtk.ApplicationWindow):
+        def __init__(self, app):
+            super().__init__(application=app, title="Barnard")
+            self.set_default_size(680, 760)
+            self.announce_ok = "announcement" in GObject.signal_list_names(Atk.Object)
+            self.prefs = read_prefs()
+            self.servers = {}
+            self.servers_error = None
+            self.server_name = ""        # the server Barnard is for (or "")
+            self.connected_once = False
+            self.state = {}
+            self.tree = []
+            self.tree_keys = []
+            self.menu_data = None
+            self.menu_wanted = 0
+            self.menu_widget = None
+            self.prompt_open = False
+            self.pending_volume = None   # (key, old volume, deadline)
+            self.sent_until = 0           # our own message's echo is not spoken
+            self.permissions_until = 0    # permission lines are spoken only when asked for
+            self.session_log = None
+            self.pending_toml = {}        # settings to write when Barnard stops
+            self.restart_after_stop = None
+            self.quitting = False
+
+            accel = Gtk.AccelGroup()
+            self.add_accel_group(accel)
+            vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            self.add(vbox)
+
+            menubar = Gtk.MenuBar()
+            vbox.pack_start(menubar, False, False, 0)
+            self.server_actions = [
+                ("_Connect or Disconnect", self.toggle_connect, "Return", None),
+                ("_Disconnect", self.disconnect, None, None),
+                (None, None, None, None),
+                ("_Add a Server", self.add_server, "<Control>n", accel),
+                ("C_hange Server", self.edit_server, "F2", None),
+                ("_Remove Server", self.remove_server, "Delete", None),
+                (None, None, None, None),
+                ("Server _Actions...", lambda: self.open_actions("server"), None, None),
+                (None, None, None, None),
+                ("_Quit", self.quit_window, "<Control>q", accel),
+            ]
+            self.self_actions = [
+                ("_Transmit, On or Off", lambda: self.command("toggle"), "<Control>t", accel),
+                ("_Mute Myself, On or Off", lambda: self.command("mute"), "<Alt>m", accel),
+                ("_Deafen Myself, On or Off", lambda: self.command("deafen"), "<Alt>d", accel),
+                ("_Record, Start or Stop", lambda: self.command("record"), "<Control>r", accel),
+                (None, None, None, None),
+                ("_Noise Suppression, On or Off", self.toggle_noise, "F9", accel),
+                ("Automatic _Gain Control, On or Off", self.toggle_agc, "F12", accel),
+                ("Re_member Transmission State, On or Off", self.toggle_remember, None, None),
+                ("Microphone _Louder", lambda: self.command("micvolume up"), "<Control><Shift>Up", accel),
+                ("Microphone _Quieter", lambda: self.command("micvolume down"), "<Control><Shift>Down", accel),
+                ("Microphone _100 Percent", lambda: self.command("micvolume reset"), None, None),
+                (None, None, None, None),
+                ("_Play a Sound File to the Channel...", self.play_file, None, None),
+                ("_Stop the Sound File", lambda: self.command("stop"), None, None),
+                (None, None, None, None),
+                ("_Actions for Myself...", lambda: self.open_actions("self"), None, None),
+                ("_Where Am I", self.where_am_i, "<Control>i", accel),
+            ]
+            self.list_actions = [
+                ("_Go to Channel, or Private Messages", self.tree_enter, "Return", None),
+                ("_Louder", lambda: self.tree_key("up"), "Right", None),
+                ("_Quieter", lambda: self.tree_key("down"), "Left", None),
+                ("_Reset Volume and Mute", lambda: self.tree_key("reset"), "BackSpace", None),
+                ("_Mute or Unmute, for Me", lambda: self.tree_key("mute"), "m", None),
+                ("_Actions...", self.tree_actions, "<Shift>F10", None),
+                (None, None, None, None),
+                ("_Write to the Channel Again", lambda: self.command("select none"), None, None),
+            ]
+            self.settings_actions = [
+                ("_Settings...", self.show_settings, "<Control>comma", accel),
+                (None, None, None, None),
+                ("_Generate a Certificate...", self.generate_certificate, None, None),
+                ("_View the Certificate", self.view_certificate, None, None),
+                ("_Import a Certificate...", self.import_certificate, None, None),
+            ]
+            self.log_actions = [
+                ("_Clear the Log", self.clear_log, "<Control>l", accel),
+                ("Save the Log _As...", self.save_log, None, None),
+                (None, None, None, None),
+                ("Save _Session Logs, On or Off", self.toggle_session_logs, None, None),
+                ("_Past Session Logs...", self.show_past_logs, None, None),
+                ("Open the Logs _Folder", self.open_logs_folder, None, None),
+            ]
+            menubar.append(self.make_menu("_Server", self.server_actions))
+            menubar.append(self.make_menu("S_elf", self.self_actions))
+            menubar.append(self.make_menu("_List", self.list_actions))
+            menubar.append(self.make_menu("Lo_g", self.log_actions))
+            menubar.append(self.make_menu("Se_ttings", self.settings_actions))
+            menubar.append(self.make_menu("_Help", [
+                ("_Keyboard Help", self.show_help, "F1", accel),
+                ("_About", self.show_about, None, None),
+            ]))
+
+            self.status_label = Gtk.Label(xalign=0)
+            self.status_label.set_margin_start(6)
+            self.status_label.set_line_wrap(True)
+            vbox.pack_start(self.status_label, False, False, 2)
+
+            vbox.pack_start(self.heading("Servers"), False, False, 0)
+            self.server_list = self.make_list("Servers", self.on_servers_key, self.server_menu)
+            sscroll = self.scrolled(self.server_list, 90)
+            vbox.pack_start(sscroll, False, True, 0)
+            vbox.pack_start(self.button_row([
+                ("Connect", self.connect_selected), ("Disconnect", self.disconnect),
+                ("Add Server", self.add_server), ("Change", self.edit_server),
+                ("Remove", self.remove_server)]), False, False, 0)
+
+            vbox.pack_start(self.heading("Channels and people"), False, False, 0)
+            self.tree_list = self.make_list("Channels and people", self.on_tree_key, self.tree_menu)
+            # Its rows have letter keys of their own (M): the screen reader must
+            # not use letters to search the list (Sona's LESSONS.md).
+            self.tree_list.get_accessible().set_role(Atk.Role.LIST)
+            tscroll = self.scrolled(self.tree_list, 200)
+            vbox.pack_start(tscroll, True, True, 0)
+            vbox.pack_start(self.button_row([
+                ("Go or Private Message", self.tree_enter),
+                ("Quieter", lambda: self.tree_key("down")), ("Louder", lambda: self.tree_key("up")),
+                ("Mute", lambda: self.tree_key("mute")), ("Reset", lambda: self.tree_key("reset")),
+                ("Actions", self.tree_actions)]), False, False, 0)
+            self.self_buttons = self.button_row([
+                ("Transmit", lambda: self.command("toggle")),
+                ("Mute Myself", lambda: self.command("mute")),
+                ("Deafen Myself", lambda: self.command("deafen")),
+                ("Record", lambda: self.command("record")),
+                ("Settings", self.show_settings)])
+            vbox.pack_start(self.self_buttons, False, False, 0)
+
+            vbox.pack_start(self.heading("Log"), False, False, 0)
+            self.log = Gtk.TextView()
+            self.log.set_editable(False)
+            self.log.set_cursor_visible(True)
+            self.log.set_wrap_mode(Gtk.WrapMode.WORD)
+            self.log.get_accessible().set_name("Log")
+            lscroll = self.scrolled(self.log, 160)
+            vbox.pack_start(lscroll, True, True, 0)
+
+            send_box = Gtk.Box(spacing=6)
+            send_box.set_margin_start(6)
+            send_box.set_margin_end(6)
+            self.to_label = Gtk.Label.new_with_mnemonic("Message to the _channel:")
+            send_box.pack_start(self.to_label, False, False, 0)
+            self.entry = Gtk.Entry()
+            self.entry.set_hexpand(True)
+            self.entry.get_accessible().set_name("Message to the channel")
+            self.to_label.set_mnemonic_widget(self.entry)
+            self.entry.connect("activate", lambda w: self.send_message())
+            self.entry.connect("key-press-event", self.on_entry_key)
+            send_box.pack_start(self.entry, True, True, 0)
+            send = Gtk.Button.new_with_mnemonic("_Send")
+            send.set_can_focus(False)
+            send.connect("clicked", lambda w: self.send_message())
+            send_box.pack_start(send, False, False, 0)
+            vbox.pack_start(send_box, False, False, 4)
+
+            # Tab and Shift+Tab go from view to view (on_window_key).
+            self.views = [self.server_list, self.tree_list, self.log, self.entry]
+            self.connect("key-press-event", self.on_window_key)
+            self.connect("delete-event", self.on_delete)
+
+            self.engine = Engine(GLib, self.on_message, self.on_engine_exit)
+            self.reload_servers()
+            self.refresh_servers(take_focus=True, focus_name=self.prefs.get("last_server"))
+            self.refresh_tree()
+            self.update_status()
+            self.log_add("Press F1 for keyboard help, F10 for the menus.", speak=False)
+            if self.servers_error:
+                self.log_add(f"barnard-ui's server list could not be read: {self.servers_error}. "
+                             "It is left as it is until you add a server.")
+            if self.prefs.get("auto_connect") and self.prefs.get("last_server") in self.servers:
+                GLib.idle_add(lambda: self.connect_server(self.prefs["last_server"]) and False)
+
+        # ---------- building ----------
+        def heading(self, text):
+            lab = Gtk.Label(xalign=0)
+            lab.set_markup(f"<b>{GLib.markup_escape_text(text)}</b>")
+            lab.set_margin_start(6)
+            lab.set_margin_top(4)
+            return lab
+
+        def scrolled(self, widget, height):
+            sc = Gtk.ScrolledWindow()
+            sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            sc.set_min_content_height(height)
+            sc.add(widget)
+            return sc
+
+        def make_list(self, name, on_key, menu):
+            lb = Gtk.ListBox()
+            lb.set_selection_mode(Gtk.SelectionMode.BROWSE)
+            lb.get_accessible().set_name(name)
+            lb.connect("key-press-event", on_key)
+            lb.connect("popup-menu", lambda w: menu(None) or True)
+            lb.connect("button-press-event", lambda w, e: self.on_click(w, e, menu))
+            hold = Gtk.GestureLongPress.new(lb)
+            hold.set_touch_only(True)
+            hold.connect("pressed", self.on_held, lb, menu)
+            lb.hold = hold
+            return lb
+
+        def button_row(self, items):
+            """Buttons for the mouse and touch. They never take the keyboard
+            focus, so Tab goes from view to view; each is also in the menus."""
+            box = Gtk.Box(spacing=4)
+            box.set_margin_start(6)
+            for label, cb in items:
+                b = Gtk.Button(label=label, can_focus=False)
+                b.connect("clicked", lambda w, f=cb: self.run_action(f))
+                box.pack_start(b, False, False, 0)
+            return box
+
+        def make_menu(self, title, items):
+            top = Gtk.MenuItem.new_with_mnemonic(title)
+            menu = Gtk.Menu()
+            for label, cb, key, accel in items:
+                if label is None:
+                    menu.append(Gtk.SeparatorMenuItem())
+                    continue
+                mi = Gtk.MenuItem.new_with_mnemonic(label)
+                mi.connect("activate", lambda w, f=cb: GLib.idle_add(self.run_action, f))
+                if key:
+                    k, mods = Gtk.accelerator_parse(key)
+                    if accel is not None:
+                        mi.add_accelerator("activate", accel, k, mods, Gtk.AccelFlags.VISIBLE)
+                    else:
+                        mi.get_child().set_accel(k, mods)   # shown only; the list has the key
+                menu.append(mi)
+            top.set_submenu(menu)
+            return top
+
+        def run_action(self, f):
+            f()
+            return False
+
+        def popup(self, menu, widget, event):
+            menu.attach_to_widget(widget, None)
+            menu.show_all()
+            if event is not None:
+                menu.popup_at_pointer(event)
+            else:
+                menu.popup_at_widget(widget, Gdk.Gravity.SOUTH_WEST, Gdk.Gravity.NORTH_WEST, None)
+            menu.select_first(False)
+
+        def simple_popup(self, items, widget, event):
+            menu = Gtk.Menu()
+            for label, cb, _key, _accel in items:
+                if label is None:
+                    menu.append(Gtk.SeparatorMenuItem())
+                    continue
+                mi = Gtk.MenuItem.new_with_mnemonic(label)
+                mi.connect("activate", lambda w, f=cb: GLib.idle_add(self.run_action, f))
+                menu.append(mi)
+            self.popup(menu, widget, event)
+
+        def row(self, text, depth=0, **attrs):
+            r = Gtk.ListBoxRow()
+            lab = Gtk.Label(xalign=0)
+            lab.set_margin_top(3)
+            lab.set_margin_bottom(3)
+            lab.set_margin_start(6 + 18 * depth)
+            r.add(lab)
+            for k, v in attrs.items():
+                setattr(r, k, v)
+            r.label = lab
+            self.set_row(r, text)
+            return r
+
+        def set_row(self, r, text):
+            if r.label.get_text() != text:
+                r.label.set_text(text)
+                r.get_accessible().set_name(text)
+
+        # ---------- speaking and the log ----------
+        def log_add(self, text, when=None, speak=True, spoken=None):
+            """Add a line to the log, and have the screen reader say it."""
+            buf = self.log.get_buffer()
+            if buf.get_char_count():
+                buf.insert(buf.get_end_iter(), "\n")
+            buf.insert(buf.get_end_iter(), text + (f" [{when}]" if when else ""))
+            if not self.log.has_focus():     # don't move a reader's cursor
+                buf.place_cursor(buf.get_end_iter())
+                self.log.scroll_to_mark(buf.get_insert(), 0, False, 0, 0)
+            if self.session_log:
+                try:
+                    with open(self.session_log, "a") as f:
+                        f.write(f"{when or time.strftime('%H:%M:%S')} {text}\n")
+                except OSError:
+                    self.session_log = None
+            if speak:
+                self.speak(spoken or text)
+
+        def speak(self, text):
+            # Like the rest of Sona: an announcement, which the screen reader
+            # speaks; spd-say only where none can be sent.
+            log = os.environ.get("SONA_SAY_LOG")
+            if log:     # for tests: what would have been said
+                with open(log, "a") as f:
+                    f.write(text + "\n")
+            if self.announce_ok:
+                try:
+                    self.get_accessible().emit("announcement", text)
+                    return
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                subprocess.Popen(["spd-say", "-P", "message", "--", text],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError:
+                pass
+
+        def clear_log(self):
+            self.log.get_buffer().set_text("")
+            self.speak("Log cleared.")
+
+        # ---------- talking with Barnard ----------
+        @property
+        def connected(self):
+            return self.engine.running and bool(self.state.get("connected"))
+
+        def command(self, text, quiet=False):
+            if not self.engine.running:
+                if not quiet:
+                    self.speak("Not connected. Choose a server and press Enter.")
+                return False
+            return self.engine.send(text)
+
+        def on_message(self, msg):
+            kind = msg.get("t")
+            if kind == "hello":
+                if msg.get("version") != PROTOCOL_VERSION:
+                    self.log_add("This Barnard talks a different version of the window's language; "
+                                 "some things may not work.")
+                self.engine.send("refresh")
+            elif kind == "line":
+                self.on_line(str(msg.get("text", "")), msg.get("time"))
+            elif kind == "event":
+                if msg.get("event") == "error" and msg.get("what"):
+                    self.speak(str(msg["what"]).capitalize() + ".")
+            elif kind == "state":
+                self.on_state(msg)
+            elif kind == "tree":
+                self.on_tree(msg.get("items") or [])
+            elif kind == "menu":
+                self.on_menu(msg)
+            elif kind == "prompt":
+                GLib.idle_add(self.ask_prompt, str(msg.get("label", "")))
+
+        def on_line(self, text, when):
+            name = self.state.get("name") or ""
+            spoken = text
+            m = re.match(r"pm/(.*?)/(.*?): (.*)", text, re.S)
+            if m:
+                src, dst, body = m.groups()
+                spoken = f"{dst}, privately: {body}" if src == name else f"{src}, privately: {body}"
+            own = name and time.monotonic() < self.sent_until and (
+                text.startswith(name + ": ") or text.startswith(f"pm/{name}/"))
+            # The server sends a channel's permissions at every move, and Barnard
+            # logs them; they are only said when asked for in the actions menu.
+            if text.startswith("Channel permissions for ") and time.monotonic() > self.permissions_until:
+                own = True
+            if self.engine.stopping and text.startswith("Disconnected"):
+                own = True      # the window says "Disconnected from NAME." itself
+            self.log_add(text, when, speak=self.prefs["speak_lines"] and not own, spoken=spoken)
+
+        def on_state(self, st):
+            old = self.state
+            self.state = st
+            was = bool(old.get("connected"))
+            now = bool(st.get("connected"))
+            if now and not was:
+                if not self.connected_once:
+                    self.connected_once = True
+                    GLib.timeout_add(700, self.say_who_is_here)
+                self.refresh_servers()
+            elif was and not now:
+                self.log_add("Barnard tries again every 15 seconds. Disconnect stops it.",
+                             speak=False)
+                self.refresh_servers()
+            if now and was:
+                if st.get("tx") != old.get("tx"):
+                    self.speak("Transmitting." if st.get("tx") else "Not transmitting.")
+                if st.get("channel_id") != old.get("channel_id") and st.get("channel"):
+                    self.speak(f"You are in {st['channel']}.")
+            elif now and not was and st.get("tx"):
+                self.speak("Transmitting.")
+            if st.get("pm_session") != old.get("pm_session"):
+                self.set_message_target(st.get("pm_name"), announce=now)
+            elif st.get("channel") != old.get("channel") and not st.get("pm_session"):
+                self.set_message_target(None, announce=False)
+            self.update_status()
+
+        def say_who_is_here(self):
+            if not self.connected:
+                return False
+            me = self.state.get("session")
+            ch = self.state.get("channel_id")
+            others = [it["name"] for it in self.tree
+                      if it.get("kind") == "user" and it.get("channel_id") == ch and it.get("session") != me]
+            where = self.state.get("channel", "")
+            if others:
+                self.speak(f"In {where}, with {', '.join(others)}.")
+            else:
+                self.speak(f"In {where}. Nobody else is here.")
+            return False
+
+        def on_engine_exit(self, code, error, asked):
+            name = self.server_name
+            was_connected = bool(self.state.get("connected"))
+            self.server_name = ""
+            self.connected_once = False
+            self.state = {}
+            self.tree = []
+            self.menu_data = None
+            self.session_log = None
+            self.refresh_servers()
+            self.refresh_tree()
+            self.set_message_target(None, announce=False)
+            self.update_status()
+            if self.pending_toml:
+                self.apply_pending_toml()
+            if self.quitting:
+                return
+            if asked:
+                self.log_add(f"Disconnected from {name}.")
+            elif code == 0 and not error:
+                self.log_add(f"Barnard closed the connection to {name}.")
+            else:
+                reason = friendly_error(error) or f"Barnard stopped (exit code {code})."
+                verb = "Lost" if was_connected else "Could not connect to"
+                self.log_add(f"{verb} {name}. {reason}")
+            if self.restart_after_stop:
+                target, self.restart_after_stop = self.restart_after_stop, None
+                GLib.idle_add(lambda: self.connect_server(target) and False)
+
+        # ---------- servers ----------
+        def reload_servers(self):
+            try:
+                self.servers = load_servers()
+                self.servers_error = None
+            except ServerFileError as e:
+                self.servers = {}
+                self.servers_error = str(e)
+
+        def refresh_servers(self, take_focus=False, focus_name=None):
+            lb = self.server_list
+            had_focus = lb.has_focus() or any(r.has_focus() for r in lb.get_children())
+            sel = focus_name or self.selected_server()
+            for child in lb.get_children():
+                lb.remove(child)
+            target = None
+            for name in sorted(self.servers):
+                state = ""
+                if name == self.server_name:
+                    state = "connected" if self.state.get("connected") else (
+                        "trying again" if self.connected_once else "connecting")
+                r = self.row(server_text(self.servers[name], state), sname=name)
+                lb.add(r)
+                if name == sel:
+                    target = r
+            if not self.servers:
+                lb.add(self.row("No servers yet. Press Control+N to add one.", sname=None))
+            lb.show_all()
+            target = target or lb.get_row_at_index(0)
+            lb.select_row(target)
+            if had_focus or take_focus:
+                target.grab_focus()
+
+        def selected_server(self):
+            r = self.server_list.get_selected_row()
+            return getattr(r, "sname", None) if r else None
+
+        def need_server(self):
+            name = self.selected_server()
+            if name is None:
+                self.speak("No server selected. Press Control+N to add one.")
+            return name
+
+        def toggle_connect(self):
+            name = self.need_server()
+            if name is None:
+                return
+            if self.engine.running and name == self.server_name:
+                self.disconnect()
+            else:
+                self.connect_server(name)
+
+        def connect_selected(self):
+            name = self.need_server()
+            if name is not None:
+                self.connect_server(name)
+
+        def connect_server(self, name):
+            if name not in self.servers:
+                return False
+            if self.engine.running:
+                if name == self.server_name:
+                    self.speak(f"Already on {name}.")
+                    return False
+                self.restart_after_stop = name
+                self.log_add(f"Leaving {self.server_name}.", speak=False)
+                self.engine.stop()
+                return False
+            s = self.servers[name]
+            cfg = read_toml() or {}
+            args = ["-server", format_address(s["address"], s["port"])]
+            if s["insecure"]:
+                args.append("-insecure")
+            if not toml_get(cfg, "username"):
+                args += ["-username", default_username()]
+            if os.path.exists(CERT_FILE) and not toml_get(cfg, "certificate"):
+                args += ["-certificate", CERT_FILE]
+            args += ["--buffers", "16"]
+            if self.prefs["audio_interval"] in PACKET_CHOICES and self.prefs["audio_interval"] != 10:
+                args += ["--audio-interval", str(self.prefs["audio_interval"])]
+            if self.prefs["jitter_buffer"] in JITTER_CHOICES and self.prefs["jitter_buffer"] != 40:
+                args += ["--jitter-buffer", str(self.prefs["jitter_buffer"])]
+            self.session_log = None
+            if load_logging_pref():
+                try:
+                    self.session_log = session_log_path(name)
+                    args += ["-log", "debug", "-logfile", self.session_log]
+                except OSError as e:
+                    self.log_add(f"The session log could not be made: {e.strerror}")
+            try:
+                self.engine.start(args, s["password"])
+            except (RuntimeError, OSError) as e:
+                self.log_add(str(e))
+                return False
+            self.server_name = name
+            self.connected_once = False
+            self.prefs["last_server"] = name
+            save_prefs(self.prefs)
+            self.refresh_servers()
+            self.update_status()
+            self.log_add(f"Connecting to {name}.")
+            return False
+
+        def disconnect(self):
+            if not self.engine.running:
+                self.speak("Not connected.")
+                return
+            self.restart_after_stop = None
+            self.engine.stop()
+
+        def server_dialog(self, title, s=None):
+            s = dict(s or {"name": "", "address": "", "port": DEFAULT_PORT, "password": "", "insecure": False})
+            d = Gtk.Dialog(title=title, transient_for=self, modal=True)
+            d.add_button("_Cancel", Gtk.ResponseType.CANCEL)
+            d.add_button("_Save", Gtk.ResponseType.OK)
+            d.set_default_response(Gtk.ResponseType.OK)
+            grid = Gtk.Grid(column_spacing=8, row_spacing=6)
+            for side in ("start", "end", "top"):
+                getattr(grid, f"set_margin_{side}")(10)
+            fields = [("name", "_Name in your list:", s["name"], False),
+                      ("address", "_Address (example.com, or example.com:port):", s["address"], False),
+                      ("port", "_Port:", str(s["port"]), False),
+                      ("password", "Server pass_word (if it has one):", s["password"], True)]
+            entries = {}
+            for row, (key, label, value, secret) in enumerate(fields):
+                lab = Gtk.Label.new_with_mnemonic(label)
+                lab.set_xalign(0)
+                e = Gtk.Entry()
+                e.set_text(value)
+                e.set_activates_default(True)
+                e.set_hexpand(True)
+                if secret:
+                    e.set_visibility(False)
+                lab.set_mnemonic_widget(e)
+                e.get_accessible().set_name(label.replace("_", "").rstrip(":"))
+                grid.attach(lab, 0, row, 1, 1)
+                grid.attach(e, 1, row, 1, 1)
+                entries[key] = e
+            show = Gtk.CheckButton.new_with_mnemonic("Sh_ow the password")
+            show.connect("toggled", lambda w: entries["password"].set_visibility(w.get_active()))
+            grid.attach(show, 1, len(fields), 1, 1)
+            insecure = Gtk.CheckButton.new_with_mnemonic(
+                "S_kip the certificate check (only for a server you trust)")
+            insecure.set_active(s["insecure"])
+            grid.attach(insecure, 1, len(fields) + 1, 1, 1)
+            note = Gtk.Label(xalign=0)
+            note.set_line_wrap(True)
+            note.set_text("Mumble's port is normally 64738. This is the same list as barnard-ui's.")
+            grid.attach(note, 0, len(fields) + 2, 2, 1)
+            d.get_content_area().pack_start(grid, True, True, 0)
+            d.show_all()
+            entries["name" if not s["name"] else "address"].grab_focus()
+            while True:
+                if d.run() != Gtk.ResponseType.OK:
+                    d.destroy()
+                    return None
+                out = {k: e.get_text().strip() for k, e in entries.items()}
+                out["password"] = entries["password"].get_text()
+                parsed = parse_address(out["address"])
+                problem = None
+                if not parsed:
+                    problem, focus = "An address is needed, without spaces.", "address"
+                else:
+                    host, port = parsed
+                    if port is None:
+                        port = out["port"]
+                        if not port.isdigit() or not 1 <= int(port) <= 65535:
+                            problem, focus = "The port is a number from 1 to 65535.", "port"
+                    name = out["name"] or host
+                    if not problem and any(c in name + out["password"] for c in "\r\n"):
+                        problem, focus = "Line breaks cannot be saved.", "name"
+                    if not problem and name != s["name"] and name in self.servers:
+                        problem, focus = f"There is already a server named {name}.", "name"
+                if problem:
+                    self.speak(problem)
+                    entries[focus].grab_focus()
+                    continue
+                d.destroy()
+                return {"name": name, "address": host, "port": int(port),
+                        "password": out["password"], "insecure": insecure.get_active()}
+
+        def write_servers(self, servers):
+            if self.servers_error and os.path.exists(SERVER_FILE):
+                kept = SERVER_FILE + ".unreadable"
+                n = 1
+                while os.path.exists(kept):
+                    n += 1
+                    kept = f"{SERVER_FILE}.unreadable{n}"
+                os.rename(SERVER_FILE, kept)
+                self.log_add(f"The old server list could not be read. It was kept as {os.path.basename(kept)}.")
+            try:
+                save_servers(servers)
+            except (OSError, ValueError) as e:
+                self.log_add(f"The server list could not be saved: {e}")
+                return False
+            self.servers = servers
+            self.servers_error = None
+            return True
+
+        def add_server(self):
+            s = self.server_dialog("Add a Server")
+            if not s:
+                return
+            servers = dict(self.servers)
+            servers[s["name"]] = s
+            if self.write_servers(servers):
+                self.refresh_servers(take_focus=True, focus_name=s["name"])
+                self.speak(f"Added {s['name']}. Press Enter on it to connect.")
+
+        def edit_server(self):
+            name = self.need_server()
+            if name is None:
+                return
+            s = self.server_dialog("Change Server", self.servers[name])
+            if not s:
+                return
+            servers = dict(self.servers)
+            del servers[name]
+            servers[s["name"]] = s
+            if self.write_servers(servers):
+                if self.server_name == name:
+                    self.server_name = s["name"]
+                self.refresh_servers(take_focus=True, focus_name=s["name"])
+                extra = " It is used the next time you connect." if self.server_name == s["name"] else ""
+                self.speak(f"Saved {s['name']}.{extra}")
+
+        def remove_server(self):
+            name = self.need_server()
+            if name is None:
+                return
+            d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
+                                  buttons=Gtk.ButtonsType.YES_NO,
+                                  text=f"Remove the server {name} from your list?")
+            resp = d.run()
+            d.destroy()
+            if resp != Gtk.ResponseType.YES:
+                return
+            servers = dict(self.servers)
+            del servers[name]
+            if self.write_servers(servers):
+                self.refresh_servers(take_focus=True)
+                self.speak(f"Removed {name}.")
+
+        # ---------- channels and people ----------
+        @staticmethod
+        def tree_key_of(it):
+            return ("u", it.get("session")) if it.get("kind") == "user" else ("c", it.get("id"))
+
+        def tree_text(self, it, names):
+            if it.get("kind") == "channel":
+                n = it.get("users", 0)
+                text = f"{it.get('name')}, channel, {plural(n, 'person', 'people')}"
+                if it.get("id") == self.state.get("channel_id"):
+                    text += ", you are here"
+                if it.get("muted"):
+                    text += ", muted for you"
+                return text
+            parts = [it.get("name", "")]
+            if it.get("self"):
+                parts.append("you")
+            parts.append(f"{it.get('volume', 100)} percent")
+            for key, words in (("local_muted", "muted for you"), ("muted", "muted by the server"),
+                               ("self_muted", "muted"), ("deafened", "deafened by the server"),
+                               ("self_deafened", "deafened"), ("suppressed", "suppressed"),
+                               ("priority", "priority speaker"), ("recording", "recording")):
+                if it.get(key):
+                    parts.append(words)
+            if it.get("session") == self.state.get("pm_session") and self.state.get("pm_session") is not None:
+                parts.append("your private messages go here")
+            return ", ".join(parts)
+
+        def on_tree(self, items):
+            self.tree = items
+            self.refresh_tree()
+            pv = self.pending_volume
+            if pv:
+                key, old, deadline = pv
+                it = next((i for i in items if self.tree_key_of(i) == key), None)
+                if it and it.get("kind") == "user" and it.get("volume") != old:
+                    self.pending_volume = None
+                    self.speak(f"{it['volume']} percent.")
+
+        def refresh_tree(self):
+            lb = self.tree_list
+            items = self.tree if self.connected else []
+            keys = [self.tree_key_of(i) for i in items]
+            names = {i.get("id"): i.get("name") for i in items if i.get("kind") == "channel"}
+            rows = lb.get_children()
+            if keys and keys == self.tree_keys and len(rows) == len(items):
+                for r, it in zip(rows, items):
+                    self.set_row(r, self.tree_text(it, names))
+                return
+            had_focus = lb.has_focus() or any(r.has_focus() for r in rows)
+            current = lb.get_selected_row()
+            sel_key = getattr(current, "tkey", None)
+            sel_index = current.get_index() if current else 0
+            for child in rows:
+                lb.remove(child)
+            target = None
+            for it in items:
+                r = self.row(self.tree_text(it, names), depth=it.get("depth", 0),
+                             tkey=self.tree_key_of(it), item=it)
+                lb.add(r)
+                if r.tkey == sel_key:
+                    target = r
+            if not items:
+                text = "Not connected." if not self.engine.running else "Connecting..."
+                lb.add(self.row(text, tkey=None, item=None))
+            self.tree_keys = keys
+            lb.show_all()
+            if target is None:
+                target = lb.get_row_at_index(min(sel_index, max(0, len(items) - 1))) or lb.get_row_at_index(0)
+            lb.select_row(target)
+            if had_focus:
+                target.grab_focus()
+
+        def selected_item(self):
+            r = self.tree_list.get_selected_row()
+            it = getattr(r, "item", None) if r else None
+            if it is None:
+                self.speak("Not connected." if not self.connected else "Nothing selected.")
+            return it
+
+        def tree_enter(self):
+            it = self.selected_item()
+            if it is None:
+                return
+            if it.get("kind") == "channel":
+                if it.get("id") == self.state.get("channel_id"):
+                    self.speak(f"You are already in {it['name']}.")
+                self.command(f"join {it['id']}")
+            elif it.get("session") == self.state.get("pm_session"):
+                self.command("select none")
+            else:
+                self.command(f"select {it['session']}")
+
+        def tree_key(self, action):
+            it = self.selected_item()
+            if it is None:
+                return
+            if it.get("kind") == "channel":
+                self.command(f"channel {it['id']} {action}")
+                if action in ("up", "down"):
+                    self.speak("Louder." if action == "up" else "Quieter.")
+                elif action == "reset":
+                    self.speak(f"Everyone in {it['name']} back to 100 percent, unmuted.")
+                return
+            self.command(f"user {it['session']} {action}")
+            if action in ("up", "down"):
+                self.pending_volume = (self.tree_key_of(it), it.get("volume"), time.monotonic() + 1)
+                GLib.timeout_add(900, self.volume_unchanged, it.get("session"), it.get("volume"), action)
+            elif action == "reset" and not it.get("self"):
+                self.speak(f"{it['name']} back to 100 percent, unmuted.")
+            elif action == "reset":
+                self.speak("Back to 100 percent, unmuted.")
+
+        def volume_unchanged(self, session, old, action):
+            pv = self.pending_volume
+            if pv and pv[0] == ("u", session):
+                self.pending_volume = None
+                it = next((i for i in self.tree if self.tree_key_of(i) == ("u", session)), None)
+                if it and it.get("volume") == old:
+                    if action == "down" and old == 0:
+                        self.speak("Already 0 percent.")
+                    else:
+                        self.speak("Barnard can change a person's volume once they have spoken.")
+            return False
+
+        def tree_actions(self):
+            it = self.selected_item()
+            if it is None:
+                return
+            if it.get("kind") == "channel":
+                self.open_actions("channel", it["id"])
+            elif it.get("self"):
+                self.open_actions("self")
+            else:
+                self.open_actions("user", it["session"])
+
+        # ---------- Barnard's actions menu (F10 in Barnard) ----------
+        def open_actions(self, kind, token=None):
+            if not self.connected:
+                self.speak("Connect to a server first.")
+                return
+            self.menu_data = None
+            self.menu_wanted = time.monotonic()
+            self.menu_widget = self.tree_list.get_selected_row() or self.tree_list
+            if kind in ("server", "self") and not self.tree_list.has_focus():
+                self.menu_widget = self.get_focus() or self.tree_list
+            self.command(f"menu {kind}" + (f" {token}" if token is not None else ""))
+            # Barnard first asks the server what we may do; the menu is shown
+            # once the answer had time to arrive, so admin actions are in it.
+            GLib.timeout_add(450, self.show_actions_menu)
+
+        def on_menu(self, msg):
+            if not msg.get("open"):
+                self.menu_data = None
+                self.menu_wanted = 0
+                return
+            self.menu_data = msg
+
+        def show_actions_menu(self):
+            if not self.menu_wanted:
+                return False
+            if self.menu_data is None:
+                if time.monotonic() - self.menu_wanted < 3:
+                    return True
+                self.menu_wanted = 0
+                self.speak("Barnard did not send its actions menu.")
+                return False
+            self.menu_wanted = 0
+            data = self.menu_data
+            menu = Gtk.Menu()
+            menu.get_accessible().set_name("Actions for " + data.get("target", ""))
+            self.fill_actions_menu(menu, data.get("items") or [])
+            menu.connect("deactivate", lambda m: GLib.timeout_add(300, self.close_actions_menu))
+            widget = self.menu_widget if isinstance(self.menu_widget, Gtk.Widget) else self.tree_list
+            self.popup(menu, widget, None)
+            return False
+
+        def fill_actions_menu(self, menu, items):
+            for it in items:
+                label = str(it.get("label", ""))
+                mi = Gtk.MenuItem(label=label)
+                mi.set_use_underline(False)
+                if it.get("children"):
+                    sub = Gtk.Menu()
+                    self.fill_actions_menu(sub, it["children"])
+                    mi.set_submenu(sub)
+                elif it.get("action"):
+                    mi.connect("activate", lambda w, i=it: self.choose_action(i))
+                else:
+                    # Information only (the target, a level): Enter says it again.
+                    mi.connect("activate", lambda w, t=label: GLib.idle_add(lambda: self.speak(t) and False))
+                menu.append(mi)
+            if not items:
+                mi = Gtk.MenuItem(label="Nothing to do here")
+                menu.append(mi)
+
+        def choose_action(self, item):
+            if item["label"].startswith("Request channel permissions"):
+                self.permissions_until = time.monotonic() + 5
+            self.command(f"menuact {item['id']} {item['label']}")
+
+        def close_actions_menu(self):
+            self.command("menuclose", quiet=True)
+            return False
+
+        def ask_prompt(self, label):
+            """An action asks for text (a reason, a name): answer it here."""
+            self.prompt_open = True
+            d = Gtk.Dialog(title="Barnard asks", transient_for=self, modal=True)
+            d.add_button("_Cancel", Gtk.ResponseType.CANCEL)
+            d.add_button("_OK", Gtk.ResponseType.OK)
+            d.set_default_response(Gtk.ResponseType.OK)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            for side in ("start", "end", "top"):
+                getattr(box, f"set_margin_{side}")(10)
+            lab = Gtk.Label(label=label + ":", xalign=0)
+            lab.set_line_wrap(True)
+            e = Gtk.Entry()
+            e.set_activates_default(True)
+            e.get_accessible().set_name(label)
+            lab.set_mnemonic_widget(e)
+            box.pack_start(lab, False, False, 0)
+            box.pack_start(e, False, False, 0)
+            d.get_content_area().pack_start(box, True, True, 0)
+            d.show_all()
+            e.grab_focus()
+            resp = d.run()
+            text = e.get_text()
+            d.destroy()
+            self.prompt_open = False
+            if resp == Gtk.ResponseType.OK:
+                self.command("prompt " + text)
+            else:
+                self.command("promptcancel", quiet=True)
+            return False
+
+        # ---------- yourself ----------
+        def toggle_noise(self):
+            self.command("noise")
+
+        def toggle_agc(self):
+            self.command("agc")
+
+        def toggle_remember(self):
+            if self.engine.running:
+                self.command("remember")
+                return
+            cfg = read_toml()
+            if cfg is None:
+                self.speak("Barnard's settings file could not be read.")
+                return
+            on = not bool(toml_get(cfg, "remembertransmissionstate", False))
+            self.write_toml({"RememberTransmissionState": on})
+            self.speak("Remember transmission state " + ("on." if on else "off."))
+
+        def play_file(self):
+            if not self.connected:
+                self.speak("Connect to a server first.")
+                return
+            d = Gtk.FileChooserDialog(title="Play a Sound File to the Channel", transient_for=self,
+                                      action=Gtk.FileChooserAction.OPEN)
+            d.add_button("_Cancel", Gtk.ResponseType.CANCEL)
+            d.add_button("_Play", Gtk.ResponseType.OK)
+            d.set_default_response(Gtk.ResponseType.OK)
+            resp = d.run()
+            path = d.get_filename()
+            d.destroy()
+            if resp == Gtk.ResponseType.OK and path:
+                self.command("file " + path)
+
+        def where_am_i(self):
+            self.speak(self.status_text())
+
+        def status_text(self):
+            if not self.engine.running:
+                return "Not connected."
+            st = self.state
+            if not st.get("connected"):
+                return (f"Trying to connect to {self.server_name} again." if self.connected_once
+                        else f"Connecting to {self.server_name}.")
+            me = st.get("session")
+            others = sum(1 for it in self.tree if it.get("kind") == "user"
+                         and it.get("channel_id") == st.get("channel_id") and it.get("session") != me)
+            parts = [f"Connected to {self.server_name} as {st.get('name', '')}, in {st.get('channel', '')}"
+                     f" with {plural(others, 'other person', 'other people')}"]
+            parts.append("transmitting" if st.get("tx") else "not transmitting")
+            if st.get("self_deafened"):
+                parts.append("deafened")
+            elif st.get("self_muted"):
+                parts.append("muted")
+            if st.get("recording"):
+                parts.append("recording")
+            if st.get("pm_name"):
+                parts.append(f"private messages to {st['pm_name']}")
+            return ", ".join(parts) + "."
+
+        def update_status(self):
+            self.status_label.set_text(self.status_text())
+
+        # ---------- messages ----------
+        def set_message_target(self, name, announce=True):
+            if name:
+                self.to_label.set_text_with_mnemonic(f"Private message to _{name}:")
+                self.entry.get_accessible().set_name(f"Private message to {name}")
+                if announce:
+                    self.speak(f"Private messages to {name}. Escape writes to the channel again.")
+                    self.entry.grab_focus()
+            else:
+                channel = self.state.get("channel")
+                self.to_label.set_text_with_mnemonic(f"Message to _{channel}:" if channel else "Message to the _channel:")
+                self.entry.get_accessible().set_name(f"Message to {channel}" if channel else "Message to the channel")
+                if announce:
+                    self.speak("Messages go to the channel again.")
+
+        def send_message(self):
+            text = self.entry.get_text()
+            if not text.strip():
+                return
+            if not self.connected:
+                self.speak("Not connected; the message was not sent.")
+                return
+            if text.startswith("/"):
+                ok = self.command("slash " + text[1:])
+            elif self.state.get("pm_session") is not None:
+                self.sent_until = time.monotonic() + 3
+                ok = self.command(f"pm {self.state['pm_session']} {text}")
+            else:
+                self.sent_until = time.monotonic() + 3
+                ok = self.command("say " + text)
+            if ok:
+                self.entry.set_text("")
+                if not text.startswith("/"):
+                    self.speak("Sent.")
+            else:
+                self.speak("Barnard did not take the message.")
+
+        def on_entry_key(self, widget, event):
+            if Gdk.keyval_name(event.keyval) == "Escape" and self.state.get("pm_session") is not None:
+                self.command("select none")
+                return True
+            return False
+
+        # ---------- settings ----------
+        def write_toml(self, values):
+            """Barnard rewrites its whole settings file while it runs, so
+            changes wait until it stops."""
+            if self.engine.running:
+                self.pending_toml.update(values)
+                return False
+            try:
+                toml_set(values)
+            except OSError as e:
+                self.log_add(f"Barnard's settings could not be saved: {e.strerror}")
+            return True
+
+        def apply_pending_toml(self):
+            values, self.pending_toml = self.pending_toml, {}
+            try:
+                toml_set(values)
+            except OSError as e:
+                self.log_add(f"Barnard's settings could not be saved: {e.strerror}")
+
+        def show_settings(self):
+            cfg = read_toml()
+            if cfg is None:
+                self.log_add("Barnard's settings file (.barnard.toml) could not be read, so it is left as it is.")
+                return
+            running = self.engine.running
+            d = Gtk.Dialog(title="Barnard Settings", transient_for=self, modal=True)
+            d.add_button("_Cancel", Gtk.ResponseType.CANCEL)
+            d.add_button("_Save", Gtk.ResponseType.OK)
+            d.set_default_response(Gtk.ResponseType.OK)
+            grid = Gtk.Grid(column_spacing=8, row_spacing=6)
+            for side in ("start", "end", "top", "bottom"):
+                getattr(grid, f"set_margin_{side}")(10)
+            row = 0
+
+            def add(label, widget):
+                nonlocal row
+                if isinstance(widget, Gtk.Entry):
+                    widget.set_activates_default(True)
+                lab = Gtk.Label.new_with_mnemonic(label)
+                lab.set_xalign(0)
+                lab.set_mnemonic_widget(widget)
+                widget.get_accessible().set_name(label.replace("_", "").rstrip(":"))
+                widget.set_hexpand(True)
+                grid.attach(lab, 0, row, 1, 1)
+                grid.attach(widget, 1, row, 1, 1)
+                row += 1
+
+            def check(label, active):
+                nonlocal row
+                c = Gtk.CheckButton.new_with_mnemonic(label)
+                c.set_active(active)
+                grid.attach(c, 0, row, 2, 1)
+                row += 1
+                return c
+
+            def combo(choices, current):
+                c = Gtk.ComboBoxText()
+                values = [v for v, _ in choices]
+                for v, text in choices:
+                    c.append_text(text)
+                c.set_active(values.index(current) if current in values else 0)
+                c.values = values
+                return c
+
+            name = Gtk.Entry()
+            name.set_text(str(toml_get(cfg, "username", "") or ""))
+            name.set_placeholder_text(default_username())
+            add("Your _name on servers (empty: " + default_username() + "):", name)
+            driver = combo(DRIVERS, str(toml_get(cfg, "audiodriver", "") or ""))
+            add("Sound s_ystem:", driver)
+            outputs, inputs = list_devices(str(toml_get(cfg, "audiodriver", "") or ""))
+            cur_in = str(toml_get(cfg, "inputdevice", "") or "")
+            cur_out = str(toml_get(cfg, "outputdevice", "") or "")
+            mic = combo([("", "Default")] + [(x, x) for x in inputs + ([cur_in] if cur_in and cur_in not in inputs else [])], cur_in)
+            add("_Microphone:", mic)
+            spk = combo([("", "Default")] + [(x, x) for x in outputs + ([cur_out] if cur_out and cur_out not in outputs else [])], cur_out)
+            add("Spea_kers or headphones:", spk)
+            level = Gtk.SpinButton.new_with_range(0, 100, 10)
+            level.set_value(round((self.state.get("mic_volume") if running and self.state else
+                                   float(toml_get(cfg, "micvolume", 1.0) or 0) * 100)))
+            add("Microphone _level, percent:", level)
+            noise_on = self.state.get("noise") if running and self.state else bool(toml_get(cfg, "noisesuppressionenabled", False))
+            agc_on = self.state.get("agc") if running and self.state else bool(toml_get(cfg, "agcenabled", True))
+            rem_on = self.state.get("remember_tx") if running and self.state else bool(toml_get(cfg, "remembertransmissionstate", False))
+            noise = check("_Noise suppression", bool(noise_on))
+            agc = check("_Automatic gain control", bool(agc_on))
+            remember = check("_Remember transmission state (start the next time as you left it)", bool(rem_on))
+            notify_cmd = toml_get(cfg, "notifycommand", None)
+            sounds = check("Event _sounds (someone joins, leaves, writes)", notify_cmd != "")
+            rformat = combo([("flac", "FLAC"), ("opus", "Opus")], str(toml_get(cfg, "recordingformat", "flac") or "flac"))
+            add("Recording _format:", rformat)
+            rdir = Gtk.Entry()
+            rdir.set_text(str(toml_get(cfg, "recordingdirectory", "~/Audio") or "~/Audio"))
+            add("Recordings _folder:", rdir)
+            packet = combo([(v, f"{v} milliseconds" + (" (normal)" if v == 10 else "")) for v in PACKET_CHOICES],
+                           self.prefs["audio_interval"])
+            add("Audio _packet length (longer for a slow connection):", packet)
+            jitter = combo([(v, f"{v} milliseconds" + (" (normal)" if v == 40 else "")) for v in JITTER_CHOICES],
+                           self.prefs["jitter_buffer"])
+            add("Incoming _buffer (longer if voices click):", jitter)
+            speak = check("Spea_k every new line of the log", self.prefs["speak_lines"])
+            auto = check("Connec_t to the last server when the window opens", self.prefs["auto_connect"])
+            logs = check("Save session _logs (shared with barnard-ui)", load_logging_pref())
+            if running:
+                note = Gtk.Label(xalign=0)
+                note.set_line_wrap(True)
+                note.set_text("Your name, the sound devices, event sounds and recording settings "
+                              "are used after you reconnect.")
+                grid.attach(note, 0, row, 2, 1)
+                row += 1
+            d.get_content_area().pack_start(grid, True, True, 0)
+            d.show_all()
+            name.grab_focus()
+            resp = d.run()
+            if resp != Gtk.ResponseType.OK:
+                d.destroy()
+                return
+            values = {}
+            values["Username"] = name.get_text().strip()
+            values["AudioDriver"] = driver.values[driver.get_active()]
+            values["InputDevice"] = mic.values[mic.get_active()]
+            values["OutputDevice"] = spk.values[spk.get_active()]
+            if sounds.get_active() and notify_cmd == "":
+                values["NotifyCommand"] = None    # Barnard puts its own sounds back
+            elif not sounds.get_active() and notify_cmd != "":
+                values["NotifyCommand"] = ""
+            values["RecordingFormat"] = rformat.values[rformat.get_active()]
+            values["RecordingDirectory"] = rdir.get_text().strip() or "~/Audio"
+            new_level = int(level.get_value())
+            restart_needed = False
+            if running:
+                # What Barnard can change at once, it changes itself.
+                if bool(noise.get_active()) != bool(noise_on):
+                    self.command("noise")
+                if bool(agc.get_active()) != bool(agc_on):
+                    self.command("agc")
+                if bool(remember.get_active()) != bool(rem_on):
+                    self.command("remember")
+                old_level = self.state.get("mic_volume", 100)
+                steps = round((new_level - old_level) / 10)
+                for _ in range(abs(steps)):
+                    self.command("micvolume up" if steps > 0 else "micvolume down")
+                changed = {}
+                for k, v in values.items():
+                    if k == "NotifyCommand" or str(toml_get(cfg, k, "") or "") != v:
+                        changed[k] = v
+                if changed:
+                    restart_needed = True
+                    self.pending_toml.update(changed)
+            else:
+                values["NoiseSuppressionEnabled"] = noise.get_active()
+                values["AGCEnabled"] = agc.get_active()
+                values["RememberTransmissionState"] = remember.get_active()
+                values["MicVolume"] = new_level / 100.0
+                self.write_toml(values)
+            self.prefs["audio_interval"] = packet.values[packet.get_active()]
+            self.prefs["jitter_buffer"] = jitter.values[jitter.get_active()]
+            self.prefs["speak_lines"] = speak.get_active()
+            self.prefs["auto_connect"] = auto.get_active()
+            save_prefs(self.prefs)
+            if logs.get_active() != load_logging_pref():
+                save_logging_pref(logs.get_active())
+            d.destroy()
+            if restart_needed:
+                q = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
+                                      buttons=Gtk.ButtonsType.YES_NO,
+                                      text="Some settings are used after reconnecting. Reconnect now?")
+                answer = q.run()
+                q.destroy()
+                if answer == Gtk.ResponseType.YES and self.server_name:
+                    self.restart_after_stop = self.server_name
+                    self.engine.stop()
+                    return
+                self.speak("Saved. They are used the next time you connect.")
+            else:
+                self.speak("Settings saved.")
+
+        # ---------- certificates (as barnard-ui's Manage Certificate) ----------
+        def message(self, text, secondary=None):
+            d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.INFO,
+                                  buttons=Gtk.ButtonsType.CLOSE, text=text)
+            if secondary:
+                d.format_secondary_text(secondary)
+            d.run()
+            d.destroy()
+
+        def confirm(self, text):
+            d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
+                                  buttons=Gtk.ButtonsType.YES_NO, text=text)
+            resp = d.run()
+            d.destroy()
+            return resp == Gtk.ResponseType.YES
+
+        def ask_text(self, title, label, value=""):
+            d = Gtk.Dialog(title=title, transient_for=self, modal=True)
+            d.add_button("_Cancel", Gtk.ResponseType.CANCEL)
+            d.add_button("_OK", Gtk.ResponseType.OK)
+            d.set_default_response(Gtk.ResponseType.OK)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            for side in ("start", "end", "top"):
+                getattr(box, f"set_margin_{side}")(10)
+            lab = Gtk.Label.new_with_mnemonic(label)
+            lab.set_xalign(0)
+            e = Gtk.Entry()
+            e.set_text(value)
+            e.set_activates_default(True)
+            lab.set_mnemonic_widget(e)
+            e.get_accessible().set_name(label.replace("_", "").rstrip(":"))
+            box.pack_start(lab, False, False, 0)
+            box.pack_start(e, False, False, 0)
+            d.get_content_area().pack_start(box, True, True, 0)
+            d.show_all()
+            e.grab_focus()
+            resp = d.run()
+            text = e.get_text()
+            d.destroy()
+            return text if resp == Gtk.ResponseType.OK else None
+
+        def generate_certificate(self):
+            if os.path.exists(CERT_FILE) and not self.confirm(
+                    "A certificate already exists. Replace it? Servers where you registered "
+                    "know you by it."):
+                return
+            name = self.ask_text("Generate a Certificate", "A _name for your certificate, such as your username:",
+                                 str(toml_get(read_toml() or {}, "username", "") or "barnard"))
+            if name is None:
+                return
+            name = name.strip() or "barnard"
+            if any(c in name for c in "\x00\r\n"):
+                self.message("The name cannot contain line breaks.")
+                return
+            subject = "/CN=" + name.replace("\\", "\\\\").replace("/", "\\/")
+            os.makedirs(BARNARD_DIR, mode=0o700, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=BARNARD_DIR, prefix=".certificate-") as tmp:
+                key, crt = os.path.join(tmp, "key"), os.path.join(tmp, "crt")
+                try:
+                    r = subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-keyout", key,
+                                        "-out", crt, "-days", "3650", "-nodes", "-subj", subject],
+                                       capture_output=True, text=True, timeout=60)
+                except (OSError, subprocess.TimeoutExpired) as e:
+                    self.message("The certificate could not be made.", str(e))
+                    return
+                if r.returncode != 0:
+                    self.message("The certificate could not be made.", r.stderr.strip()[-400:])
+                    return
+                with open(key) as f:
+                    pem = f.read()
+                with open(crt) as f:
+                    pem += "\n" + f.read()
+            write_private(CERT_FILE, pem)
+            self.message("Certificate made.", "It is used the next time you connect.")
+
+        def view_certificate(self):
+            if not os.path.exists(CERT_FILE):
+                self.message("You have no certificate yet.",
+                             "Settings, Generate a Certificate makes one. Servers know registered people by it.")
+                return
+            try:
+                r = subprocess.run(["openssl", "x509", "-in", CERT_FILE, "-noout", "-subject", "-dates",
+                                    "-fingerprint"], capture_output=True, text=True, timeout=20)
+                out = r.stdout.strip()
+            except (OSError, subprocess.TimeoutExpired):
+                out = ""
+            self.show_text("Your Certificate", out or "The certificate could not be read.")
+
+        def import_certificate(self):
+            d = Gtk.FileChooserDialog(title="Import a Certificate (a PEM file with the certificate and its key)",
+                                      transient_for=self, action=Gtk.FileChooserAction.OPEN)
+            d.add_button("_Cancel", Gtk.ResponseType.CANCEL)
+            d.add_button("_Import", Gtk.ResponseType.OK)
+            d.set_default_response(Gtk.ResponseType.OK)
+            resp = d.run()
+            path = d.get_filename()
+            d.destroy()
+            if resp != Gtk.ResponseType.OK or not path:
+                return
+            try:
+                if os.path.exists(CERT_FILE) and os.path.samefile(path, CERT_FILE):
+                    self.message("That is already Barnard's certificate.")
+                    return
+                with open(path, "rb") as f:
+                    data = f.read()
+            except OSError as e:
+                self.message("The file could not be read.", e.strerror)
+                return
+
+            def ssl(*args):
+                return subprocess.run(["openssl"] + list(args) + ["-in", path], capture_output=True, timeout=20)
+            try:
+                ok = ssl("x509", "-noout").returncode == 0
+                why = "The file has no certificate in it."
+                if ok:
+                    ok = ssl("pkey", "-check", "-noout").returncode == 0
+                    why = "The file has no private key in it."
+                if ok:
+                    ok = ssl("x509", "-pubkey", "-noout").stdout.strip() == ssl("pkey", "-pubout").stdout.strip()
+                    why = "The certificate and the key do not belong together."
+            except (OSError, subprocess.TimeoutExpired) as e:
+                ok, why = False, str(e)
+            if not ok:
+                self.message("This certificate was not imported.", why)
+                return
+            if os.path.exists(CERT_FILE) and not self.confirm("A certificate already exists. Replace it?"):
+                return
+            os.makedirs(BARNARD_DIR, mode=0o700, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=BARNARD_DIR, prefix=".certificate-")
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, CERT_FILE)
+            self.message("Certificate imported.", "It is used the next time you connect.")
+
+        # ---------- logs ----------
+        def show_text(self, title, text):
+            d = Gtk.Dialog(title=title, transient_for=self, modal=True)
+            d.add_button("_Close", Gtk.ResponseType.CLOSE)
+            d.set_default_size(560, 480)
+            tv = Gtk.TextView()
+            tv.set_editable(False)
+            tv.set_cursor_visible(True)
+            tv.set_wrap_mode(Gtk.WrapMode.WORD)
+            tv.get_buffer().set_text(text)
+            tv.get_buffer().place_cursor(tv.get_buffer().get_start_iter())
+            tv.get_accessible().set_name(title)
+            sc = Gtk.ScrolledWindow()
+            sc.add(tv)
+            d.get_content_area().pack_start(sc, True, True, 0)
+            d.show_all()
+            tv.grab_focus()
+            d.run()
+            d.destroy()
+
+        def save_log(self):
+            d = Gtk.FileChooserDialog(title="Save the Log", transient_for=self, action=Gtk.FileChooserAction.SAVE)
+            d.add_button("_Cancel", Gtk.ResponseType.CANCEL)
+            d.add_button("_Save", Gtk.ResponseType.OK)
+            d.set_default_response(Gtk.ResponseType.OK)
+            d.set_do_overwrite_confirmation(True)
+            d.set_current_name(f"barnard-{time.strftime('%Y-%m-%d-%H%M')}.txt")
+            resp = d.run()
+            path = d.get_filename()
+            d.destroy()
+            if resp != Gtk.ResponseType.OK or not path:
+                return
+            buf = self.log.get_buffer()
+            try:
+                with open(path, "w") as f:
+                    f.write(buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False) + "\n")
+                self.speak("Log saved.")
+            except OSError as e:
+                self.log_add(f"The log could not be saved: {e.strerror}")
+
+        def toggle_session_logs(self):
+            on = not load_logging_pref()
+            try:
+                save_logging_pref(on)
+            except OSError as e:
+                self.log_add(f"Could not save the choice: {e.strerror}")
+                return
+            self.speak("Session logs on. They start with the next connection, in the folder barnard-logs."
+                       if on else "Session logs off.")
+
+        def show_past_logs(self):
+            try:
+                files = sorted((f for f in os.listdir(LOG_DIR) if f.endswith(".log")),
+                               key=lambda f: os.path.getmtime(os.path.join(LOG_DIR, f)), reverse=True)
+            except OSError:
+                files = []
+            if not files:
+                self.message("No session logs yet.",
+                             "Turn on Log, Save Session Logs, and the next connection is written to barnard-logs.")
+                return
+            d = Gtk.Dialog(title="Past Session Logs", transient_for=self, modal=True)
+            d.add_button("_Close", Gtk.ResponseType.CLOSE)
+            d.add_button("_Open", Gtk.ResponseType.OK)
+            d.set_default_size(420, 360)
+            lb = Gtk.ListBox()
+            lb.get_accessible().set_name("Session logs, newest first")
+            for f in files:
+                lb.add(self.row(f, fname=f))
+            lb.connect("row-activated", lambda w, r: d.response(Gtk.ResponseType.OK))
+            sc = Gtk.ScrolledWindow()
+            sc.add(lb)
+            d.get_content_area().pack_start(sc, True, True, 0)
+            d.show_all()
+            first = lb.get_row_at_index(0)
+            lb.select_row(first)
+            first.grab_focus()
+            while d.run() == Gtk.ResponseType.OK:
+                r = lb.get_selected_row()
+                if r:
+                    try:
+                        with open(os.path.join(LOG_DIR, r.fname), errors="replace") as fh:
+                            text = fh.read()
+                    except OSError as e:
+                        text = f"Could not read it: {e.strerror}"
+                    self.show_text(r.fname, text or "This log is empty.")
+            d.destroy()
+
+        def open_logs_folder(self):
+            os.makedirs(LOG_DIR, mode=0o700, exist_ok=True)
+            try:
+                subprocess.Popen(["xdg-open", LOG_DIR], stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+            except OSError as e:
+                self.log_add(f"Could not open the folder: {e.strerror}")
+
+        # ---------- help ----------
+        def show_help(self):
+            self.show_text("Keyboard Help", HELP_TEXT)
+
+        def show_about(self):
+            self.message(f"Barnard for Sona {__version__}",
+                         "This window runs Barnard, the Mumble client for screen reader users by "
+                         "Storm Dragon, Chris Brannon, Brandon McGinty-Carroll, Tim Cooper and others "
+                         "(git.stormux.org/storm/barnard, GPL version 2), with Sona's control link.")
+
+        # ---------- menus on lines ----------
+        def server_menu(self, event):
+            if self.selected_server() is None:
+                self.simple_popup([("_Add a Server", self.add_server, None, None)], self.server_list, event)
+                return
+            self.simple_popup(self.server_actions[:6], self.server_list.get_selected_row() or self.server_list, event)
+
+        def tree_menu(self, event):
+            self.tree_actions()
+
+        def on_click(self, lb, event, menu):
+            if event.type == Gdk.EventType.BUTTON_PRESS and event.button == 3:
+                r = lb.get_row_at_y(int(event.y))
+                if r:
+                    lb.select_row(r)
+                    r.grab_focus()
+                    menu(event)
+                return True
+            if event.type == Gdk.EventType._2BUTTON_PRESS and event.button == 1:
+                if lb is self.server_list:
+                    self.toggle_connect()
+                else:
+                    self.tree_enter()
+                return True
+            return False
+
+        def on_held(self, gesture, x, y, lb, menu):
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+            r = lb.get_row_at_y(int(y))
+            if r:
+                lb.select_row(r)
+                r.grab_focus()
+                menu(None)
+
+        # ---------- keys ----------
+        def focus_view(self, view):
+            if isinstance(view, Gtk.ListBox):
+                r = view.get_selected_row() or view.get_row_at_index(0)
+                (r or view).grab_focus()
+            else:
+                view.grab_focus()
+
+        def on_window_key(self, widget, event):
+            key = Gdk.keyval_name(event.keyval)
+            if key in ("Tab", "ISO_Left_Tab", "KP_Tab") and not event.state & (
+                    Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.MOD1_MASK):
+                focus = self.get_focus()
+                for i, view in enumerate(self.views):
+                    if focus is not None and (focus is view or focus.is_ancestor(view)):
+                        back = key == "ISO_Left_Tab" or event.state & Gdk.ModifierType.SHIFT_MASK
+                        self.focus_view(self.views[(i + (-1 if back else 1)) % len(self.views)])
+                        return True
+                return False
+            if key == "Escape" and self.log.has_focus():
+                r = self.tree_list.get_selected_row() if self.connected else self.server_list.get_selected_row()
+                if r:
+                    r.grab_focus()
+                return True
+            return False
+
+        def on_servers_key(self, widget, event):
+            mods = event.state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.MOD1_MASK
+                                  | Gdk.ModifierType.SHIFT_MASK)
+            key = Gdk.keyval_name(event.keyval)
+            if mods:
+                return False
+            if key in ("Return", "KP_Enter", "space"):
+                self.toggle_connect()
+            elif key == "F2":
+                self.edit_server()
+            elif key in ("Delete", "KP_Delete"):
+                self.remove_server()
+            elif key in ("Insert", "KP_Insert"):
+                self.add_server()
+            else:
+                return False
+            return True
+
+        def on_tree_key(self, widget, event):
+            if event.state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.MOD1_MASK
+                              | Gdk.ModifierType.SHIFT_MASK):
+                return False
+            key = Gdk.keyval_name(event.keyval)
+            if key in ("Return", "KP_Enter"):
+                self.tree_enter()
+            elif key in ("Right", "plus", "KP_Add", "equal"):
+                self.tree_key("up")
+            elif key in ("Left", "minus", "KP_Subtract"):
+                self.tree_key("down")
+            elif key == "BackSpace":
+                self.tree_key("reset")
+            elif key in ("m", "M"):
+                self.tree_key("mute")
+            else:
+                return False
+            return True
+
+        # ---------- closing ----------
+        def quit_window(self):
+            self.quitting = True
+            self.restart_after_stop = None
+            self.engine.stop()
+            self.engine.cleanup()
+            self.destroy()
+
+        def on_delete(self, *args):
+            self.quit_window()
+            return False
+
+    class BarnardApp(Gtk.Application):
+        def __init__(self):
+            # One window only: starting it again brings the window forward.
+            super().__init__(application_id="org.sona.Barnard")
+            self.window = None
+
+        def do_activate(self):
+            if self.window is None:
+                self.window = BarnardWindow(self)
+                self.window.show_all()
+            self.window.present()
+
+    app = BarnardApp()
+    return app.run([sys.argv[0]])
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
+        print(__doc__)
+        sys.exit(0)
+    if len(sys.argv) > 1:
+        print(__doc__)
+        sys.exit(2)
+    sys.exit(run_gui())
