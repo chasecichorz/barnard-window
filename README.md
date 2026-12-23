@@ -1,29 +1,48 @@
 # Sona Chat window
 
-Sona Chat: Mumble voice chat in a window made for screen readers, Barnard without the terminal.
-In Sona's menu it is Sona Chat (`sona-chat`, also `sona-barnard`). It drives Chase's Sona Chat
-(github.com/chasecichorz/sona-chat), Barnard with Sona's additions such as channel passwords:
-a password question is typed hidden. Sona's own server, Sona Community, is put in the server
+Sona Chat: Mumble voice chat in a window made for screen readers, for Linux.
+In Sona's menu it is Sona Chat (`sona-chat`, also `sona-barnard`). It drives
+Chase's Sona Chat engine (`sona-chat-engine`, github.com/chasecichorz/sona-chat),
+the same core the Windows window is built on: the connection, stereo sound
+both ways, noise suppression (RNNoise), file playback in stereo, recording
+(WAV, FLAC or Opus), event sounds on the speakers you chose, channels,
+channel passwords, roles and permissions, and Barnard's whole actions menu
+(kick, ban, channels, the ban list, the access lists). A password question
+is typed hidden. Sona's own server, Sona Community, is put in the server
 list once, the first time (`SONA_CHAT_SERVER=HOST:PORT` names another).
 
-[Barnard](https://git.stormux.org/storm/barnard) is a Mumble client for
-the terminal, made for blind people. This window (`sona-barnard`) runs
-Barnard itself on a terminal it keeps hidden and talks to it through
-its control link (`--gui-fd`, `gui.go` in Sona Chat). Barnard still does the connection, the sound, its
-settings in `~/.barnard.toml` (including "Remember transmission state") and
-its actions menu. The window shows the saved servers (the same list as
-barnard-ui, `~/.config/barnard/servers.conf`), Barnard's channels and
-people, and its log, and the screen reader speaks what Barnard says.
+[Barnard](https://git.stormux.org/storm/barnard) is a Mumble client for the
+terminal, made for blind people. Until version 3 this window ran terminal
+Barnard on a hidden terminal; now it talks to the engine over its control
+link (`-gui-fd`, `cmd/sona-chat-engine/link.go` in Sona Chat), and no
+terminal runs underneath. The settings are still Barnard's own:
+`~/.barnard.toml` (volume per person, saved channel passwords, microphone
+level, noise suppression, "Remember transmission state"), the server list
+`~/.config/barnard/servers.conf` (shared with barnard-ui) and the
+certificate `~/.config/barnard/barnard.pem`. Terminal Barnard and this
+window use the same files, so nothing has to be set up twice. The window's
+own choices are in `~/.config/sona/barnard.json`.
 
 Press F1 in the window for every key. The window uses Barnard's own keys
-where it can: Control+T to talk, Alt+M, Alt+D, F9, F12, Control+R. The
-Menu key or Shift+F10 on a person or channel opens Barnard's actions menu
-(its F10).
+where it can: Control+T to talk (or, with Push to talk on in Settings, hold
+it), Alt+M, Alt+D, F9, F12, Control+R. The Menu key or Shift+F10 on a person
+or channel opens the actions menu.
+
+Scripts and keyboard shortcuts: `sona-chat --talk` turns talking on or off
+in the open window; `sona-chat --command "say Hello"` gives it a command;
+and so does a line written to the command pipe
+`$XDG_RUNTIME_DIR/sona-chat/commands`.
+
+`sona-chat --server HOST --private [--transmit]` opens a window of its own
+beside the usual one, with no certificate and nothing saved: Sona Assist's
+voice help uses it, so the server never takes it and your usual Sona Chat
+for one person.
 
 Sona Linux (https://github.com/chasecichorz/Sona) builds it from this
-repository, in `barnard-window.nix`, and its check `barnard` tests the
-control link. It needs Python 3 with PyGObject and GTK 3, and a Barnard
-with the control link.
+repository, in `barnard-window.nix`. It needs Python 3 with PyGObject and
+GTK 3, and `sona-chat-engine` (or, with `SONA_CHAT_ENGINE`, another engine
+that talks the control link).
 
 It is free software under the GNU General Public License, version 3 or
-later, like Sona (see LICENSE). Barnard itself is GPL version 2.
+later, like Sona (see LICENSE). Barnard and Sona Chat's engine are GPL
+version 2.
