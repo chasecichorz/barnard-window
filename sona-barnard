@@ -1,15 +1,17 @@
 #!/usr/bin/python3
 """Sona Chat: Mumble voice chat in a window made for screen readers.
 
-Sona Chat (github.com/chasecichorz/sona-chat) is Barnard
-(git.stormux.org/storm/barnard), the Mumble client for the terminal made
-for blind people, with Sona's additions. This window runs it on a
-terminal it keeps hidden, and talks to it through its control link
-(--gui-fd, gui.go). Barnard still does the
-talking: the connection, the sound, its settings in ~/.barnard.toml
-(including "Remember transmission state") and its actions menu. The
-window shows what Barnard shows, and the screen reader reads what Barnard
-says: who connects, joins, leaves, writes, mutes or records.
+Sona Chat (github.com/chasecichorz/sona-chat) is Chase's Barnard
+(git.stormux.org/storm/barnard), the Mumble client made for blind people,
+for Windows and Linux. This window drives Sona Chat's engine
+(sona-chat-engine), the same core the Windows window is built on: the
+connection, stereo sound both ways, noise suppression, file playback,
+recording, event sounds, channels, passwords, roles and permissions, and
+Barnard's actions menu. It talks to the engine over a control link
+(--gui-fd); no terminal Barnard runs underneath. The settings stay in
+Barnard's ~/.barnard.toml, shared with terminal Barnard. The screen reader
+reads what the engine says: who connects, joins, leaves, writes, mutes or
+records.
 
 The window, from top to bottom (Tab moves between them, like Barnard):
   Servers: the servers you saved, the same list as barnard-ui's
@@ -29,25 +31,36 @@ Usage:
                         name is set in Settings, and go into CHANNEL (a
                         name, or a path such as Games/Poker). With the
                         window open already, that window does it.
+  sona-barnard --server ... --private [--transmit]
+                        a window of its own, apart from your usual one, for
+                        voice help: no certificate (so the server does not
+                        take it for your usual Sona Chat), and it saves
+                        nothing (servers, settings); --transmit talks at once
+  sona-barnard --talk   talk on or off in the open window (for a keyboard
+                        shortcut of the desktop)
+  sona-barnard --command "COMMAND"
+                        give the open window's engine a command, for
+                        example --command "say Hello" (see the help)
   sona-barnard --help   this text
 
+Scripts can also write commands, one per line, to the command pipe of the
+open window: $XDG_RUNTIME_DIR/sona-chat/commands (only you may write to it).
+
 Sona Manager's "Talk to a Sona helper by voice" (Get Support) uses
---server sonalinux.com --channel Support.
+--server sonalinux.com --channel Support. Sona Assist's voice help uses
+--private --transmit.
 """
 
-__version__ = "2.0"
+__version__ = "3.0"
 
-import fcntl
 import json
 import os
 import re
 import shlex
 import socket
-import struct
 import subprocess
 import sys
 import tempfile
-import termios
 import time
 
 HOME = os.path.expanduser("~")
@@ -61,18 +74,23 @@ CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME
 PREFS_FILE = os.path.join(CONFIG_DIR, "barnard.json")
 CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "sona-barnard")
 
-# The Barnard program (the package sets this). SONA_BARNARD_EXTRA_ARGS is
-# for tests, for example "--tone-test", which needs no sound card.
-ENGINE = os.environ.get("SONA_BARNARD_BIN", "barnard")
+# Sona Chat's engine (the package sets this; SONA_BARNARD_BIN is the old
+# name). SONA_BARNARD_EXTRA_ARGS is for tests, for example "-insecure".
+ENGINE = (os.environ.get("SONA_CHAT_ENGINE") or os.environ.get("SONA_BARNARD_BIN")
+          or "sona-chat-engine")
 EXTRA_ARGS = shlex.split(os.environ.get("SONA_BARNARD_EXTRA_ARGS", ""))
+# The command pipe of the usual window, for scripts.
+RUN_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or CACHE_DIR, "sona-chat")
+COMMAND_PIPE = os.path.join(RUN_DIR, "commands")
 
 DEFAULT_PORT = 64738
 # Sona's own Mumble server, put in the server list once, the first time
 # (see add_sona_server). SONA_CHAT_SERVER=HOST:PORT names another one.
 SONA_SERVER_NAME = "Sona Community"
 SONA_SERVER = os.environ.get("SONA_CHAT_SERVER", "sonalinux.com:64738")
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSIONS = (1, 2)
 
+RECORDING_FORMATS = [("wav", "WAV"), ("flac", "FLAC"), ("opus", "Opus")]
 DRIVERS = [("", "Automatic"), ("pipewire", "PipeWire"), ("pulse", "PulseAudio"),
            ("alsa", "ALSA"), ("jack", "JACK")]
 PACKET_CHOICES = [10, 20, 40, 60]
@@ -95,7 +113,8 @@ F10 does in Sona Chat itself).
 
 Anywhere in the window, with Sona Chat's keys:
   Control+T: transmit on or off (talk). With Remember transmission state
-    on (Settings), Sona Chat starts the next time as you left it.
+    on (Settings), Sona Chat starts the next time as you left it. With
+    Push to talk on (Settings), you talk only while you hold Control+T.
   Alt+M: mute or unmute yourself. Alt+D: deafen or undeafen yourself.
   F9: noise suppression on or off. F12: automatic gain control on or off.
   Control+R: record on or off (the server must allow it).
@@ -126,6 +145,15 @@ In the Channels and people list (Sona Chat's keys):
 Message box:
   Enter sends. A line that starts with a slash is a Sona Chat command, for
   example /admin kick Name reason.
+
+Talking from any program: give a keyboard shortcut of your desktop the
+command "sona-chat --talk"; it turns talking on or off in this window.
+
+Scripts: sona-chat --command "say Hello" gives this window a command, and
+so does a line written to the command pipe, $XDG_RUNTIME_DIR/sona-chat/commands.
+The commands: say TEXT, pm-name NAME TEXT, join CHANNEL, toggle, micup,
+micdown, mute, deafen, record, file PATH, stop, noise, agc, status,
+admin TEXT.
 """
 
 
@@ -252,12 +280,17 @@ def parse_address(raw):
 def parse_options(argv):
     """The command line's options: a dict, or a ValueError saying what is
     wrong with it."""
-    names = {"--server": "server", "--username": "username", "--channel": "channel"}
+    names = {"--server": "server", "--username": "username", "--channel": "channel",
+             "--command": "command"}
+    switches = {"--private": "private", "--transmit": "transmit", "--talk": "talk"}
     got = {}
     args = list(argv)
     while args:
         arg = args.pop(0)
         key, eq, value = arg.partition("=")
+        if key in switches and not eq:
+            got[switches[key]] = True
+            continue
         if key not in names:
             raise ValueError(f"unknown option {arg}")
         if not eq:
@@ -270,6 +303,8 @@ def parse_options(argv):
         got[names[key]] = value
     if ("username" in got or "channel" in got) and "server" not in got:
         raise ValueError("--username and --channel go with --server")
+    if ("private" in got or "transmit" in got) and "server" not in got:
+        raise ValueError("--private and --transmit go with --server")
     if "server" in got:
         host, _, port = got["server"].rpartition(":")
         if host and port.isdigit():
@@ -426,7 +461,8 @@ def list_devices(driver):
 # ---------- the window's own settings ----------
 
 PREF_DEFAULTS = {"speak_lines": True, "audio_interval": 10, "jitter_buffer": 40,
-                 "last_server": "", "auto_connect": False, "sona_server_added": False}
+                 "last_server": "", "auto_connect": False, "sona_server_added": False,
+                 "sound_volume": 50, "push_to_talk": False, "fingerprints": {}}
 
 
 def read_prefs():
@@ -455,8 +491,8 @@ def save_prefs(prefs):
 # ---------- Barnard itself ----------
 
 class Engine:
-    """Sona Chat running on a hidden terminal, and the line-by-line talk with
-    it over its control link. Lives on the GTK main loop."""
+    """Sona Chat's engine, and the line-by-line talk with it over its control
+    link. Lives on the GTK main loop."""
 
     def __init__(self, GLib, on_message, on_exit):
         self.GLib = GLib
@@ -464,7 +500,6 @@ class Engine:
         self.on_exit = on_exit         # on_exit(exit_code, error_text, asked_to_stop)
         self.proc = None
         self.sock = None
-        self.master = None
         self.watches = {}
         self.buf = b""
         self.password_file = None
@@ -486,54 +521,26 @@ class Engine:
                 f.write(password)
             args = args + ["-password-file", self.password_file]
         ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-        master, slave = os.openpty()
-        # A roomy terminal, which nobody sees: Barnard draws its screen there.
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 160, 0, 0))
-        env = dict(os.environ, TERM="xterm")
         err = open(self.err_path, "w")
-
-        def child_setup():
-            # Barnard's terminal library opens /dev/tty: the hidden terminal
-            # must be its controlling terminal.
-            os.setsid()
-            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-
         try:
+            # A session of its own, so it never reads the window's terminal.
             self.proc = subprocess.Popen(
-                [ENGINE] + args + ["--gui-fd", str(theirs.fileno())] + EXTRA_ARGS,
-                stdin=slave, stdout=slave, stderr=err, env=env,
-                pass_fds=(theirs.fileno(),), preexec_fn=child_setup, close_fds=True)
+                [ENGINE] + args + ["-gui-fd", str(theirs.fileno())] + EXTRA_ARGS,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err,
+                pass_fds=(theirs.fileno(),), start_new_session=True, close_fds=True)
         except OSError as e:
             for x in (ours, theirs):
                 x.close()
-            os.close(master)
-            os.close(slave)
             err.close()
             self.remove_password_file()
             self.proc = None
             raise RuntimeError(f"Sona Chat could not be started: {e.strerror}") from e
         err.close()
         theirs.close()
-        os.close(slave)
         ours.setblocking(False)
         self.sock = ours
-        self.master = master
-        os.set_blocking(master, False)
         cond = self.GLib.IO_IN | self.GLib.IO_HUP | self.GLib.IO_ERR
-        self.watches = {"sock": self.GLib.io_add_watch(ours.fileno(), cond, self.readable),
-                        "pty": self.GLib.io_add_watch(master, cond, self.drain)}
-
-    def drain(self, fd, cond):
-        """Sona Chat's screen goes nowhere; it is read so Sona Chat never waits."""
-        try:
-            while os.read(fd, 65536):
-                pass
-        except BlockingIOError:
-            return True
-        except OSError:
-            pass
-        self.watches.pop("pty", None)
-        return False
+        self.watches = {"sock": self.GLib.io_add_watch(ours.fileno(), cond, self.readable)}
 
     def readable(self, fd, cond):
         try:
@@ -634,12 +641,6 @@ class Engine:
         if self.sock is not None:
             self.sock.close()
             self.sock = None
-        if self.master is not None:
-            try:
-                os.close(self.master)
-            except OSError:
-                pass
-            self.master = None
         self.remove_password_file()
 
 
@@ -677,8 +678,11 @@ def run_gui():
     from gi.repository import Atk
 
     class BarnardWindow(Gtk.ApplicationWindow):
-        def __init__(self, app):
-            super().__init__(application=app, title="Sona Chat")
+        def __init__(self, app, private=False):
+            # private: Sona Assist's voice help, a window of its own (see
+            # --private): no certificate, nothing saved.
+            self.private = private
+            super().__init__(application=app, title="Sona Chat, voice help" if private else "Sona Chat")
             self.set_default_size(680, 760)
             self.announce_ok = "announcement" in GObject.signal_list_names(Atk.Object)
             self.prefs = read_prefs()
@@ -702,6 +706,10 @@ def run_gui():
             self.quitting = False
             self.start_username = ""     # --username: the name when none is set
             self.start_channel = ""      # --channel: where to go once connected
+            self.start_transmit = False  # --transmit: talk once connected
+            self.engine_version = 1
+            self.untrusted = None        # (server, fingerprint) the engine could not trust
+            self.ptt_down = False        # push to talk: Control+T is held
 
             accel = Gtk.AccelGroup()
             self.add_accel_group(accel)
@@ -840,11 +848,14 @@ def run_gui():
             # Tab and Shift+Tab go from view to view (on_window_key).
             self.views = [self.server_list, self.tree_list, self.log, self.entry]
             self.connect("key-press-event", self.on_window_key)
+            self.connect("key-release-event", self.on_window_key_up)
+            self.connect("focus-out-event", lambda *a: self.on_focus_out())
             self.connect("delete-event", self.on_delete)
 
             self.engine = Engine(GLib, self.on_message, self.on_engine_exit)
             self.reload_servers()
-            self.add_sona_server()
+            if not self.private:
+                self.add_sona_server()
             self.refresh_servers(take_focus=True, focus_name=self.prefs.get("last_server"))
             self.refresh_tree()
             self.update_status()
@@ -852,7 +863,7 @@ def run_gui():
             if self.servers_error:
                 self.log_add(f"barnard-ui's server list could not be read: {self.servers_error}. "
                              "It is left as it is until you add a server.")
-            if self.prefs.get("auto_connect") and self.prefs.get("last_server") in self.servers:
+            if self.prefs.get("auto_connect") and self.prefs.get("last_server") in self.servers and not self.private:
                 GLib.idle_add(lambda: self.connect_server(self.prefs["last_server"]) and False)
 
         def open_server(self, options):
@@ -862,6 +873,11 @@ def run_gui():
             host, port = options["host"], options["port"]
             name = next((n for n, s in self.servers.items()
                          if s["address"].lower() == host.lower() and s["port"] == port), None)
+            if name is None and self.private:
+                name = SONA_SERVER_NAME if f"{host}:{port}".lower() == SONA_SERVER.lower() else host
+                self.servers[name] = {"name": name, "address": host, "port": port,
+                                      "password": "", "insecure": False}
+                self.refresh_servers(focus_name=name)
             if name is None:
                 if self.servers_error:
                     self.log_add(f"{host} could not be added: the server list could not be read.")
@@ -878,6 +894,7 @@ def run_gui():
                 self.refresh_servers(focus_name=name)
                 self.log_add(f"{name} is added to your servers.", speak=False)
             self.start_username = options.get("username", "")
+            self.start_transmit = bool(options.get("transmit"))
             channel = options.get("channel", "")
             if self.engine.running and name == self.server_name:
                 if channel:
@@ -885,6 +902,16 @@ def run_gui():
                 return
             self.start_channel = channel
             self.connect_server(name)
+
+        def remote(self, options):
+            """--talk and --command from a keyboard shortcut or a script."""
+            if not self.connected:
+                self.speak("Sona Chat is not connected.")
+                return
+            if options.get("talk"):
+                self.command("toggle")
+            if options.get("command"):
+                self.command(options["command"])
 
         # ---------- building ----------
         def heading(self, text):
@@ -1043,12 +1070,15 @@ def run_gui():
         def on_message(self, msg):
             kind = msg.get("t")
             if kind == "hello":
-                if msg.get("version") != PROTOCOL_VERSION:
+                self.engine_version = msg.get("version") or 1
+                if self.engine_version not in PROTOCOL_VERSIONS:
                     self.log_add("This Sona Chat talks a different version of the window's language; "
                                  "some things may not work.")
                 self.engine.send("refresh")
             elif kind == "line":
-                self.on_line(str(msg.get("text", "")), msg.get("time"))
+                self.on_line(str(msg.get("text", "")), msg.get("time"), msg.get("speak"))
+            elif kind == "untrusted":
+                self.untrusted = (self.server_name, str(msg.get("fingerprint", "")))
             elif kind == "event":
                 if msg.get("event") == "error" and msg.get("what"):
                     self.speak(str(msg["what"]).capitalize() + ".")
@@ -1061,7 +1091,14 @@ def run_gui():
             elif kind == "prompt":
                 GLib.idle_add(self.ask_prompt, str(msg.get("label", "")), bool(msg.get("secret")))
 
-        def on_line(self, text, when):
+        def on_line(self, text, when, speak=None):
+            if speak is not None:
+                # The engine says which lines are for the ear: events and
+                # what others write, not the echo of your own.
+                if self.engine.stopping and text.startswith("Disconnected"):
+                    speak = False   # the window says "Disconnected from NAME." itself
+                self.log_add(text, when, speak=self.prefs["speak_lines"] and bool(speak))
+                return
             name = self.state.get("name") or ""
             spoken = text
             m = re.match(r"pm/(.*?)/(.*?): (.*)", text, re.S)
@@ -1092,7 +1129,9 @@ def run_gui():
                 self.log_add("Sona Chat tries again every 15 seconds. Disconnect stops it.",
                              speak=False)
                 self.refresh_servers()
-            if now and was:
+            if self.engine_version >= 2:
+                pass    # the engine says these itself
+            elif now and was:
                 if st.get("tx") != old.get("tx"):
                     self.speak("Transmitting." if st.get("tx") else "Not transmitting.")
                 if st.get("channel_id") != old.get("channel_id") and st.get("channel"):
@@ -1140,6 +1179,10 @@ def run_gui():
                 self.log_add(f"Disconnected from {name}.")
             elif code == 0 and not error:
                 self.log_add(f"Sona Chat closed the connection to {name}.")
+            elif self.untrusted and self.untrusted[0] == name and self.untrusted[1]:
+                fingerprint = self.untrusted[1]
+                self.untrusted = None
+                GLib.idle_add(self.offer_trust, name, fingerprint)
             else:
                 reason = friendly_error(error) or f"Sona Chat stopped (exit code {code})."
                 verb = "Lost" if was_connected else "Could not connect to"
@@ -1148,8 +1191,31 @@ def run_gui():
                 target, self.restart_after_stop = self.restart_after_stop, None
                 GLib.idle_add(lambda: self.connect_server(target) and False)
 
+        def offer_trust(self, name, fingerprint):
+            """A server with a certificate of its own making (most Mumble
+            servers): trust it, as the Windows window does, by remembering
+            its fingerprint. A changed certificate is refused later."""
+            pretty = ":".join(fingerprint[i:i + 2] for i in range(0, len(fingerprint), 2)).upper()
+            self.log_add(f"{name}'s certificate is not one this computer knows.")
+            if self.confirm(f"{name} has a certificate of its own making, which this computer "
+                            "cannot check. Many Mumble servers have one. Trust this server and "
+                            f"connect? Its fingerprint is {pretty}."):
+                self.prefs["fingerprints"][name] = fingerprint
+                self.save_prefs()
+                self.connect_server(name)
+            else:
+                self.log_add(f"Not connected to {name}.")
+            return False
+
+        def save_prefs(self):
+            if not self.private:
+                save_prefs(self.prefs)
+
         # ---------- servers ----------
         def reload_servers(self):
+            if self.private:
+                self.servers, self.servers_error = {}, None
+                return
             try:
                 self.servers = load_servers()
                 self.servers_error = None
@@ -1243,15 +1309,32 @@ def run_gui():
             args = ["-server", format_address(s["address"], s["port"])]
             if s["insecure"]:
                 args.append("-insecure")
+            elif self.prefs["fingerprints"].get(name):
+                args += ["-trust-fingerprint", self.prefs["fingerprints"][name]]
             if not toml_get(cfg, "username"):
                 args += ["-username", self.start_username or default_username()]
             if self.start_channel:
                 # Once, at this connection (Sona Chat's -channel).
                 args += ["-channel", self.start_channel]
                 self.start_channel = ""
-            if os.path.exists(CERT_FILE) and not toml_get(cfg, "certificate"):
+            if self.private:
+                # No certificate: with yours the server would take this
+                # window and your usual Sona Chat for one person, throw one
+                # off for the other, and both would come back in a loop.
+                args += ["-certificate", "", "-no-save"]
+            elif os.path.exists(CERT_FILE) and not toml_get(cfg, "certificate"):
                 args += ["-certificate", CERT_FILE]
-            args += ["--buffers", "16"]
+            if self.start_transmit:
+                args.append("-auto-transmit")
+                self.start_transmit = False
+            if not self.private:
+                try:
+                    os.makedirs(RUN_DIR, mode=0o700, exist_ok=True)
+                    args += ["-fifo", COMMAND_PIPE]
+                except OSError:
+                    pass
+            args += ["-sound-volume", str(self.prefs["sound_volume"])]
+            args += ["-buffers", "16"]
             if self.prefs["audio_interval"] in PACKET_CHOICES and self.prefs["audio_interval"] != 10:
                 args += ["--audio-interval", str(self.prefs["audio_interval"])]
             if self.prefs["jitter_buffer"] in JITTER_CHOICES and self.prefs["jitter_buffer"] != 40:
@@ -1271,7 +1354,7 @@ def run_gui():
             self.server_name = name
             self.connected_once = False
             self.prefs["last_server"] = name
-            save_prefs(self.prefs)
+            self.save_prefs()
             self.refresh_servers()
             self.update_status()
             self.log_add(f"Connecting to {name}.")
@@ -1356,6 +1439,9 @@ def run_gui():
                         "password": out["password"], "insecure": insecure.get_active()}
 
         def write_servers(self, servers):
+            if self.private:
+                self.servers = servers      # voice help saves nothing
+                return True
             if self.servers_error and os.path.exists(SERVER_FILE):
                 kept = SERVER_FILE + ".unreadable"
                 n = 1
@@ -1853,7 +1939,11 @@ def run_gui():
             remember = check("_Remember transmission state (start the next time as you left it)", bool(rem_on))
             notify_cmd = toml_get(cfg, "notifycommand", None)
             sounds = check("Event _sounds (someone joins, leaves, writes)", notify_cmd != "")
-            rformat = combo([("flac", "FLAC"), ("opus", "Opus")], str(toml_get(cfg, "recordingformat", "flac") or "flac"))
+            svol = Gtk.SpinButton.new_with_range(0, 100, 10)
+            svol.set_value(self.prefs["sound_volume"])
+            add("Event sounds _volume, percent (they play on the speakers chosen above):", svol)
+            ptt = check("_Push to talk: talk only while Control+T is held down", self.prefs["push_to_talk"])
+            rformat = combo(RECORDING_FORMATS, str(toml_get(cfg, "recordingformat", "flac") or "flac"))
             add("Recording _format:", rformat)
             rdir = Gtk.Entry()
             rdir.set_text(str(toml_get(cfg, "recordingdirectory", "~/Audio") or "~/Audio"))
@@ -1922,8 +2012,12 @@ def run_gui():
             self.prefs["audio_interval"] = packet.values[packet.get_active()]
             self.prefs["jitter_buffer"] = jitter.values[jitter.get_active()]
             self.prefs["speak_lines"] = speak.get_active()
+            if int(svol.get_value()) != self.prefs["sound_volume"]:
+                self.prefs["sound_volume"] = int(svol.get_value())
+                self.command("soundvolume %d" % self.prefs["sound_volume"], quiet=True)
+            self.prefs["push_to_talk"] = ptt.get_active()
             self.prefs["auto_connect"] = auto.get_active()
-            save_prefs(self.prefs)
+            self.save_prefs()
             if logs.get_active() != load_logging_pref():
                 save_logging_pref(logs.get_active())
             d.destroy()
@@ -2227,6 +2321,13 @@ def run_gui():
 
         def on_window_key(self, widget, event):
             key = Gdk.keyval_name(event.keyval)
+            if (self.prefs["push_to_talk"] and key in ("t", "T") and event.state & Gdk.ModifierType.CONTROL_MASK
+                    and not event.state & (Gdk.ModifierType.MOD1_MASK | Gdk.ModifierType.SHIFT_MASK)):
+                # Held down: the key repeats; talking starts once.
+                if not self.ptt_down:
+                    self.ptt_down = True
+                    self.command("micup")
+                return True
             if key in ("Tab", "ISO_Left_Tab", "KP_Tab") and not event.state & (
                     Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.MOD1_MASK):
                 focus = self.get_focus()
@@ -2242,6 +2343,20 @@ def run_gui():
                     r.grab_focus()
                 return True
             return False
+
+        def on_window_key_up(self, widget, event):
+            if self.ptt_down and Gdk.keyval_name(event.keyval) in ("t", "T", "Control_L", "Control_R"):
+                self.ptt_down = False
+                self.command("micdown", quiet=True)
+                return True
+            return False
+
+        def on_focus_out(self):
+            # Leaving the window while holding the key must not leave the
+            # microphone on.
+            if self.ptt_down:
+                self.ptt_down = False
+                self.command("micdown", quiet=True)
 
         def on_servers_key(self, widget, event):
             mods = event.state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.MOD1_MASK
@@ -2293,16 +2408,20 @@ def run_gui():
             return False
 
     class BarnardApp(Gtk.Application):
-        def __init__(self):
+        def __init__(self, private):
             # One window only: starting it again brings the window forward,
-            # and gives it the new command line's options.
-            super().__init__(application_id="org.sona.Barnard",
-                             flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+            # and gives it the new command line's options. A private window
+            # (voice help) is one of its own, beside the usual one.
+            flags = Gio.ApplicationFlags.HANDLES_COMMAND_LINE
+            if private:
+                flags |= Gio.ApplicationFlags.NON_UNIQUE
+            super().__init__(application_id="org.sona.Barnard", flags=flags)
+            self.private = private
             self.window = None
 
         def do_activate(self):
             if self.window is None:
-                self.window = BarnardWindow(self)
+                self.window = BarnardWindow(self, private=self.private)
                 self.window.show_all()
             self.window.present()
 
@@ -2312,12 +2431,20 @@ def run_gui():
             except ValueError as e:
                 command_line.printerr(f"sona-barnard: {e}\n")
                 return 2
+            if (options.get("talk") or options.get("command")) and not options.get("server"):
+                # For a shortcut or a script: the open window does it, and
+                # no window is opened for it.
+                if self.window is None:
+                    command_line.printerr("sona-barnard: Sona Chat is not open\n")
+                    return 1
+                self.window.remote(options)
+                return 0
             self.activate()
             if options.get("server"):
                 self.window.open_server(options)
             return 0
 
-    app = BarnardApp()
+    app = BarnardApp("--private" in sys.argv[1:])
     return app.run(sys.argv)
 
 
