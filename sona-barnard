@@ -34,8 +34,8 @@ Usage:
   sona-barnard --server ... --private [--transmit]
                         a window of its own, apart from your usual one, for
                         voice help: no certificate (so the server does not
-                        take it for your usual Sona Chat), nothing saved to
-                        your server list; --transmit talks at once
+                        take it for your usual Sona Chat), and it saves
+                        nothing (servers, settings); --transmit talks at once
   sona-barnard --talk   talk on or off in the open window (for a keyboard
                         shortcut of the desktop)
   sona-barnard --command "COMMAND"
@@ -1321,7 +1321,7 @@ def run_gui():
                 # No certificate: with yours the server would take this
                 # window and your usual Sona Chat for one person, throw one
                 # off for the other, and both would come back in a loop.
-                args += ["-certificate", ""]
+                args += ["-certificate", "", "-no-save"]
             elif os.path.exists(CERT_FILE) and not toml_get(cfg, "certificate"):
                 args += ["-certificate", CERT_FILE]
             if self.start_transmit:
