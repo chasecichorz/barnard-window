@@ -51,7 +51,7 @@ Sona Manager's "Talk to a Sona helper by voice" (Get Support) uses
 --private --transmit.
 """
 
-__version__ = "3.0"
+__version__ = "3.1"
 
 import json
 import os
@@ -94,6 +94,24 @@ RECORDING_FORMATS = [("wav", "WAV"), ("flac", "FLAC"), ("opus", "Opus")]
 DRIVERS = [("", "Automatic"), ("pipewire", "PipeWire"), ("pulse", "PulseAudio"),
            ("alsa", "ALSA"), ("jack", "JACK")]
 PACKET_CHOICES = [10, 20, 40, 60]
+# The audio quality of what you send (Sona Chat's engine: quality.go). The
+# engine keeps it in ~/.barnard.toml (AudioQuality, AudioBitrate, SendMono,
+# AudioInterval), which terminal Barnard reads too.
+QUALITY_CHOICES = [
+    ("auto", "Automatic: the best the server allows (the usual)"),
+    ("highest", "Highest: the most the server allows, with longer packets if that helps"),
+    ("high", "High: about 96 kilobits in stereo, 64 in mono"),
+    ("medium", "Medium: about 48 kilobits"),
+    ("low", "Low: about 24 kilobits, saves data on a weak connection"),
+    ("custom", "Custom: the kilobits you choose below"),
+]
+SEND_CHOICES = [(False, "Stereo, when the microphone or the file is stereo"),
+                (True, "Mono, one channel, a little less data")]
+QUALITY_PACKETS = [(0, "Automatic: 10 milliseconds, or what Highest picks"),
+                   (10, "10 milliseconds: the shortest delay"),
+                   (20, "20 milliseconds"),
+                   (40, "40 milliseconds: saves some data"),
+                   (60, "60 milliseconds: saves the most data, the longest delay")]
 JITTER_CHOICES = [0, 20, 40, 60]
 
 HELP_TEXT = """Sona Chat keyboard help
@@ -153,7 +171,20 @@ Scripts: sona-chat --command "say Hello" gives this window a command, and
 so does a line written to the command pipe, $XDG_RUNTIME_DIR/sona-chat/commands.
 The commands: say TEXT, pm-name NAME TEXT, join CHANNEL, toggle, micup,
 micdown, mute, deafen, record, file PATH, stop, noise, agc, status,
-admin TEXT.
+admin TEXT, and quality: quality auto, highest, high, medium or low,
+quality custom 64 (a number of kilobits), quality mono, quality stereo,
+quality packet 10, 20, 40, 60 or auto; quality alone says the quality.
+
+Audio quality (Settings menu, Audio Quality): how good what you send
+sounds, and how much data it takes. Automatic is the best the server
+allows. Highest is the most the server allows. High is about 96 kilobits
+in stereo and 64 in mono, Medium about 48, Low about 24, to save data on
+a weak connection. Custom is a number of kilobits you choose. It never
+goes above what the server allows, and follows the server if it lowers
+its limit. Stereo or mono: how you send a stereo microphone or file.
+Audio packet length: longer packets save data, shorter ones have less
+delay. A change is used at once; a new packet length, while you talk,
+from the next time you start talking. Control+I says the quality.
 """
 
 
@@ -761,6 +792,7 @@ def run_gui():
             ]
             self.settings_actions = [
                 ("_Settings...", self.show_settings, "<Control>comma", accel),
+                ("Audio _Quality...", lambda: self.show_settings(focus="quality"), None, None),
                 (None, None, None, None),
                 ("_Generate a Certificate...", self.generate_certificate, None, None),
                 ("_View the Certificate", self.view_certificate, None, None),
@@ -1801,7 +1833,11 @@ def run_gui():
                 parts.append("recording")
             if st.get("pm_name"):
                 parts.append(f"private messages to {st['pm_name']}")
-            return ", ".join(parts) + "."
+            text = ", ".join(parts) + "."
+            quality = (st.get("quality") or {}).get("text")
+            if quality:
+                text += f" {quality}."
+            return text
 
         def update_status(self):
             self.status_label.set_text(self.status_text())
@@ -1869,13 +1905,37 @@ def run_gui():
             except OSError as e:
                 self.log_add(f"Sona Chat's settings could not be saved: {e.strerror}")
 
-        def show_settings(self):
+        def current_quality(self, cfg):
+            """The audio quality: from the engine while it runs, else from
+            ~/.barnard.toml. (choice, custom kbps, mono, packet ms or 0)"""
+            q = self.state.get("quality") if self.engine.running and self.state else None
+            if q:
+                return (q.get("choice") or "auto", int(q.get("custom_kbps") or 0),
+                        bool(q.get("mono")), int(q.get("packet_ms_set") or 0))
+            choice = str(toml_get(cfg, "audioquality", "") or "auto").lower()
+            if choice not in [c for c, _ in QUALITY_CHOICES]:
+                choice = "auto"
+            try:
+                kbps = int(toml_get(cfg, "audiobitrate", 0) or 0)
+            except (TypeError, ValueError):
+                kbps = 0
+            try:
+                packet = int(toml_get(cfg, "audiointerval", 0) or 0)
+            except (TypeError, ValueError):
+                packet = 0
+            if packet not in PACKET_CHOICES:
+                # The window's own packet length, before the quality setting.
+                packet = self.prefs["audio_interval"] if self.prefs["audio_interval"] != 10 else 0
+            return choice, kbps, bool(toml_get(cfg, "sendmono", False)), packet
+
+        def show_settings(self, focus=None):
             cfg = read_toml()
             if cfg is None:
                 self.log_add("Sona Chat's settings file (.barnard.toml) could not be read, so it is left as it is.")
                 return
             running = self.engine.running
-            d = Gtk.Dialog(title="Sona Chat Settings", transient_for=self, modal=True)
+            d = Gtk.Dialog(title="Sona Chat Settings" + (": Audio Quality" if focus == "quality" else ""),
+                           transient_for=self, modal=True)
             d.add_button("_Cancel", Gtk.ResponseType.CANCEL)
             d.add_button("_Save", Gtk.ResponseType.OK)
             d.set_default_response(Gtk.ResponseType.OK)
@@ -1934,11 +1994,11 @@ def run_gui():
             noise_on = self.state.get("noise") if running and self.state else bool(toml_get(cfg, "noisesuppressionenabled", False))
             agc_on = self.state.get("agc") if running and self.state else bool(toml_get(cfg, "agcenabled", True))
             rem_on = self.state.get("remember_tx") if running and self.state else bool(toml_get(cfg, "remembertransmissionstate", False))
-            noise = check("_Noise suppression", bool(noise_on))
+            noise = check("Noise s_uppression", bool(noise_on))
             agc = check("_Automatic gain control", bool(agc_on))
             remember = check("_Remember transmission state (start the next time as you left it)", bool(rem_on))
             notify_cmd = toml_get(cfg, "notifycommand", None)
-            sounds = check("Event _sounds (someone joins, leaves, writes)", notify_cmd != "")
+            sounds = check("_Event sounds (someone joins, leaves, writes)", notify_cmd != "")
             svol = Gtk.SpinButton.new_with_range(0, 100, 10)
             svol.set_value(self.prefs["sound_volume"])
             add("Event sounds _volume, percent (they play on the speakers chosen above):", svol)
@@ -1947,26 +2007,35 @@ def run_gui():
             add("Recording _format:", rformat)
             rdir = Gtk.Entry()
             rdir.set_text(str(toml_get(cfg, "recordingdirectory", "~/Audio") or "~/Audio"))
-            add("Recordings _folder:", rdir)
-            packet = combo([(v, f"{v} milliseconds" + (" (normal)" if v == 10 else "")) for v in PACKET_CHOICES],
-                           self.prefs["audio_interval"])
-            add("Audio _packet length (longer for a slow connection):", packet)
+            add("Recordings fol_der:", rdir)
+            q_choice, q_kbps, q_mono, q_packet = self.current_quality(cfg)
+            quality = combo(QUALITY_CHOICES, q_choice)
+            add("Audio _quality of what you send:", quality)
+            kbps = Gtk.SpinButton.new_with_range(8, 510, 8)
+            kbps.set_value(q_kbps or 64)
+            add("Custom _bitrate, kilobits, 8 to 510 (for Custom):", kbps)
+            send = combo(SEND_CHOICES, q_mono)
+            add("S_tereo or mono when sending:", send)
+            packet = combo(QUALITY_PACKETS, q_packet)
+            add("Audio packet len_gth (longer saves data, shorter has less delay):", packet)
             jitter = combo([(v, f"{v} milliseconds" + (" (normal)" if v == 40 else "")) for v in JITTER_CHOICES],
                            self.prefs["jitter_buffer"])
-            add("Incoming _buffer (longer if voices click):", jitter)
-            speak = check("Spea_k every new line of the log", self.prefs["speak_lines"])
-            auto = check("Connec_t to the last server when the window opens", self.prefs["auto_connect"])
-            logs = check("Save session _logs (shared with barnard-ui)", load_logging_pref())
+            add("_Incoming buffer (longer if voices click):", jitter)
+            speak = check("Read _out every new line of the log", self.prefs["speak_lines"])
+            auto = check("_Join the last server when the window opens", self.prefs["auto_connect"])
+            logs = check("_Write session logs to files (shared with barnard-ui)", load_logging_pref())
             if running:
                 note = Gtk.Label(xalign=0)
                 note.set_line_wrap(True)
                 note.set_text("Your name, the sound devices, event sounds and recording settings "
-                              "are used after you reconnect.")
+                              "are used after you reconnect. The audio quality is used at once; "
+                              "a new packet length, while you talk, from the next time you start "
+                              "talking. The log says which.")
                 grid.attach(note, 0, row, 2, 1)
                 row += 1
             d.get_content_area().pack_start(grid, True, True, 0)
             d.show_all()
-            name.grab_focus()
+            (quality if focus == "quality" else name).grab_focus()
             resp = d.run()
             if resp != Gtk.ResponseType.OK:
                 d.destroy()
@@ -2009,7 +2078,12 @@ def run_gui():
                 values["RememberTransmissionState"] = remember.get_active()
                 values["MicVolume"] = new_level / 100.0
                 self.write_toml(values)
-            self.prefs["audio_interval"] = packet.values[packet.get_active()]
+            new_q = (quality.values[quality.get_active()], int(kbps.get_value()),
+                     send.values[send.get_active()], packet.values[packet.get_active()])
+            if new_q != (q_choice, q_kbps, q_mono, q_packet):
+                self.set_quality(*new_q)
+            # The packet length is the quality's now (AudioInterval).
+            self.prefs["audio_interval"] = 10
             self.prefs["jitter_buffer"] = jitter.values[jitter.get_active()]
             self.prefs["speak_lines"] = speak.get_active()
             if int(svol.get_value()) != self.prefs["sound_volume"]:
@@ -2034,6 +2108,21 @@ def run_gui():
                 self.speak("Saved. They are used the next time you connect.")
             else:
                 self.speak("Settings saved.")
+
+        def set_quality(self, choice, kbps, mono, packet):
+            """A new audio quality: the engine uses it at once and keeps it in
+            ~/.barnard.toml; without the engine it is written there for the
+            next connection."""
+            if self.engine.running:
+                words = ["custom", str(kbps)] if choice == "custom" else [choice]
+                words += ["mono" if mono else "stereo", "packet", str(packet) if packet else "auto"]
+                self.command("quality " + " ".join(words))
+                return
+            self.write_toml({"AudioQuality": None if choice == "auto" else choice,
+                             "AudioBitrate": kbps if choice == "custom" or kbps != 64 else None,
+                             "SendMono": True if mono else None,
+                             "AudioInterval": packet or None})
+            self.speak("Audio quality saved. It is used when you connect.")
 
         # ---------- certificates (as barnard-ui's Manage Certificate) ----------
         def message(self, text, secondary=None):
