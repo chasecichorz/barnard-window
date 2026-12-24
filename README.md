@@ -38,12 +38,33 @@ time you start talking. Control+I says it. The engine keeps it in
 `sona-chat --command "quality high"` (or `quality custom 64`,
 `quality mono`, `quality packet 20`) changes it from a script.
 
+Hearing yourself: Monitor my audio (F8, the Self menu, the check box under
+the message box, or Settings) plays your own voice while you talk, exactly
+as the others hear it: the engine takes the packets as they are sent, after
+the audio quality, and decodes them again. Use it to check your microphone
+level, the quality and noise. It is off until you turn it on, and the engine
+keeps it in `~/.barnard.toml` (`MonitorAudio`, `MonitorVolume`). Test my
+microphone (Shift+F8, or its check box) does the same when you are not
+talking or not connected, and sends nothing; when not connected, the window
+starts the engine for the test only (`sona-chat-engine -mic-test`), and it
+ends with the test. Talking ends the test. The monitor volume: Alt+Shift+Up
+and Alt+Shift+Down, the slider, or Settings. The window says "on" and "off",
+and, once for each output that may be speakers, that headphones are best
+(from speakers the microphone hears you again: an echo). The delay from the
+microphone to your ears is about 70 milliseconds with 10 millisecond packets
+on PipeWire (measured by the engine's tests/monitor-test.sh). Scripts:
+`sona-chat --command "monitor on"`, `monitorvolume 80`, `mictest off`.
+
 The tests: `tests/private.sh tests/quality-test.sh WINDOW ENGINE` (see the
-top of tests/quality-test.sh).
+top of tests/quality-test.sh) and `tests/private.sh tests/monitor-test.sh
+WINDOW ENGINE` (the monitor: keys, check boxes, the slider and what is said,
+on a hidden display, with a private PipeWire of null sinks).
 
 Press F1 in the window for every key. The window uses Barnard's own keys
 where it can: Control+T to talk (or, with Push to talk on in Settings, hold
-it), Alt+M, Alt+D, F9, F12, Control+R. The Menu key or Shift+F10 on a person
+it), Alt+M, Alt+D, F9, F12, Control+R, and Sona Chat's F8 (Monitor my
+audio), Shift+F8 (Test my microphone), Alt+Shift+Up and Down (the monitor
+volume). The Menu key or Shift+F10 on a person
 or channel opens the actions menu.
 
 Scripts and keyboard shortcuts: `sona-chat --talk` turns talking on or off
