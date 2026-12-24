@@ -22,6 +22,9 @@ The window, from top to bottom (Tab moves between them, like Barnard):
     The Menu key or Shift+F10 opens Barnard's actions menu for the line.
   Log: everything Barnard says, which is also spoken.
   Message box: Enter sends to your channel, or to the person chosen.
+  Under it: Monitor my audio and Test my microphone (hear yourself, as
+    the others hear you) and the monitor volume. F8, Shift+F8 and
+    Alt+Shift+Up and Down do the same from anywhere in the window.
 
 Usage:
   sona-barnard          open the window
@@ -51,7 +54,7 @@ Sona Manager's "Talk to a Sona helper by voice" (Get Support) uses
 --private --transmit.
 """
 
-__version__ = "3.1"
+__version__ = "3.2"
 
 import json
 import os
@@ -113,6 +116,11 @@ QUALITY_PACKETS = [(0, "Automatic: 10 milliseconds, or what Highest picks"),
                    (40, "40 milliseconds: saves some data"),
                    (60, "60 milliseconds: saves the most data, the longest delay")]
 JITTER_CHOICES = [0, 20, 40, 60]
+# Monitor my audio (Sona Chat's engine: core/monitor.go): MonitorAudio,
+# MonitorVolume (0 to 1) and MonitorTipSaidFor in ~/.barnard.toml.
+HEADPHONE_WORDS = ("headphone", "headset", "earphone", "earbud", "earpod", "airpod", "buds")
+HEADPHONES_TIP = ("Headphones are best: from speakers, the microphone hears you again "
+                  "and you get an echo")
 
 HELP_TEXT = """Sona Chat keyboard help
 
@@ -135,6 +143,10 @@ Anywhere in the window, with Sona Chat's keys:
     Push to talk on (Settings), you talk only while you hold Control+T.
   Alt+M: mute or unmute yourself. Alt+D: deafen or undeafen yourself.
   F9: noise suppression on or off. F12: automatic gain control on or off.
+  F8: Monitor my audio on or off: hear yourself while you talk, exactly
+    as the others hear you. Shift+F8: Test my microphone on or off: hear
+    yourself without sending anything, also when not connected.
+  Alt+Shift+Up and Alt+Shift+Down: the monitor louder or quieter.
   Control+R: record on or off (the server must allow it).
   Control+Shift+Up and Control+Shift+Down: microphone level up or down.
   Control+L: clear the log. Control+I: say where you are.
@@ -173,7 +185,9 @@ The commands: say TEXT, pm-name NAME TEXT, join CHANNEL, toggle, micup,
 micdown, mute, deafen, record, file PATH, stop, noise, agc, status,
 admin TEXT, and quality: quality auto, highest, high, medium or low,
 quality custom 64 (a number of kilobits), quality mono, quality stereo,
-quality packet 10, 20, 40, 60 or auto; quality alone says the quality.
+quality packet 10, 20, 40, 60 or auto; quality alone says the quality;
+monitor, monitor on, monitor off; monitorvolume up, down or a percentage;
+mictest, mictest on, mictest off.
 
 Audio quality (Settings menu, Audio Quality): how good what you send
 sounds, and how much data it takes. Automatic is the best the server
@@ -185,6 +199,18 @@ its limit. Stereo or mono: how you send a stereo microphone or file.
 Audio packet length: longer packets save data, shorter ones have less
 delay. A change is used at once; a new packet length, while you talk,
 from the next time you start talking. Control+I says the quality.
+
+Hearing yourself: Monitor my audio (F8, the Self menu, or the check box
+under the message box) plays your own voice while you talk, exactly as
+the others hear it: after the audio quality, encoded and decoded again.
+Use it to check your microphone level, the quality and noise. It is off
+until you turn it on, and Sona Chat remembers it. Test my microphone
+(Shift+F8) does the same when you are not talking, or not connected at
+all, and sends nothing: nobody else hears it. Talking ends the test. The
+monitor volume (Alt+Shift+Up and Down, the slider, or Settings) is 100
+percent when you hear yourself as loud as the others do. Use headphones:
+from speakers the microphone hears you again and you get an echo. You hear
+yourself about a tenth of a second late, as the others do.
 """
 
 
@@ -741,6 +767,8 @@ def run_gui():
             self.engine_version = 1
             self.untrusted = None        # (server, fingerprint) the engine could not trust
             self.ptt_down = False        # push to talk: Control+T is held
+            self.test_only = False       # the engine runs only Test my microphone (no server)
+            self.syncing = False         # the monitor controls are being set from the state
 
             accel = Gtk.AccelGroup()
             self.add_accel_group(accel)
@@ -773,6 +801,11 @@ def run_gui():
                 ("Microphone _Louder", lambda: self.command("micvolume up"), "<Control><Shift>Up", accel),
                 ("Microphone _Quieter", lambda: self.command("micvolume down"), "<Control><Shift>Down", accel),
                 ("Microphone _100 Percent", lambda: self.command("micvolume reset"), None, None),
+                (None, None, None, None),
+                ("M_onitor My Audio, On or Off", self.toggle_monitor, "F8", accel),
+                ("Test My Mi_crophone, On or Off", self.toggle_mic_test, "<Shift>F8", accel),
+                ("Monitor Lo_uder", lambda: self.monitor_volume("up"), "<Alt><Shift>Up", accel),
+                ("Monitor Qu_ieter", lambda: self.monitor_volume("down"), "<Alt><Shift>Down", accel),
                 (None, None, None, None),
                 ("_Play a Sound File to the Channel...", self.play_file, None, None),
                 ("_Stop the Sound File", lambda: self.command("stop"), None, None),
@@ -849,6 +882,33 @@ def run_gui():
                 ("Record", lambda: self.command("record")),
                 ("Settings", self.show_settings)])
             vbox.pack_start(self.self_buttons, False, False, 0)
+            # Monitor my audio, Test my microphone and the monitor volume,
+            # for the mouse and touch; the keys and the Self menu do the same.
+            monitor_box = Gtk.Box(spacing=8)
+            monitor_box.set_margin_start(6)
+            self.monitor_check = Gtk.CheckButton(label="Monitor my audio", can_focus=False)
+            self.monitor_check.get_accessible().set_name("Monitor my audio")
+            self.monitor_check.get_accessible().set_description(
+                "Hear yourself while you talk, as the others hear you. F8")
+            self.monitor_check.connect("toggled", lambda w: self.on_monitor_check())
+            monitor_box.pack_start(self.monitor_check, False, False, 0)
+            self.test_check = Gtk.CheckButton(label="Test my microphone", can_focus=False)
+            self.test_check.get_accessible().set_name("Test my microphone")
+            self.test_check.get_accessible().set_description(
+                "Hear yourself without sending anything, also when not connected. Shift+F8")
+            self.test_check.connect("toggled", lambda w: self.on_test_check())
+            monitor_box.pack_start(self.test_check, False, False, 0)
+            monitor_box.pack_start(Gtk.Label(label="Monitor volume:"), False, False, 0)
+            self.monitor_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 10)
+            self.monitor_scale.set_can_focus(False)
+            self.monitor_scale.set_digits(0)
+            self.monitor_scale.set_size_request(160, -1)
+            self.monitor_scale.get_accessible().set_name("Monitor volume")
+            self.monitor_scale.get_accessible().set_description(
+                "Percent. Alt+Shift+Up and Alt+Shift+Down")
+            self.monitor_scale.connect("value-changed", lambda w: self.on_monitor_scale())
+            monitor_box.pack_start(self.monitor_scale, True, True, 0)
+            vbox.pack_start(monitor_box, False, False, 0)
 
             vbox.pack_start(self.heading("Log"), False, False, 0)
             self.log = Gtk.TextView()
@@ -891,6 +951,7 @@ def run_gui():
             self.refresh_servers(take_focus=True, focus_name=self.prefs.get("last_server"))
             self.refresh_tree()
             self.update_status()
+            self.sync_monitor()
             self.log_add("Press F1 for keyboard help, F10 for the menus.", speak=False)
             if self.servers_error:
                 self.log_add(f"barnard-ui's server list could not be read: {self.servers_error}. "
@@ -1175,6 +1236,7 @@ def run_gui():
             elif st.get("channel") != old.get("channel") and not st.get("pm_session"):
                 self.set_message_target(None, announce=False)
             self.update_status()
+            self.sync_monitor()
 
         def say_who_is_here(self):
             if not self.connected:
@@ -1191,6 +1253,21 @@ def run_gui():
             return False
 
         def on_engine_exit(self, code, error, asked):
+            if self.test_only:
+                # The engine that ran only Test my microphone (it said why
+                # when it could not start).
+                self.test_only = False
+                self.state = {}
+                if self.pending_toml:
+                    self.apply_pending_toml()
+                self.update_status()
+                self.sync_monitor()
+                if self.quitting:
+                    return
+                if self.restart_after_stop:
+                    target, self.restart_after_stop = self.restart_after_stop, None
+                    GLib.idle_add(lambda: self.connect_server(target) and False)
+                return
             name = self.server_name
             was_connected = bool(self.state.get("connected"))
             self.server_name = ""
@@ -1205,6 +1282,7 @@ def run_gui():
             self.update_status()
             if self.pending_toml:
                 self.apply_pending_toml()
+            self.sync_monitor()
             if self.quitting:
                 return
             if asked:
@@ -1328,6 +1406,12 @@ def run_gui():
         def connect_server(self, name):
             if name not in self.servers:
                 return False
+            if self.engine.running and self.test_only:
+                # Connecting ends Test my microphone; then it connects.
+                self.log_add("Test my microphone off.")
+                self.restart_after_stop = name
+                self.engine.stop()
+                return False
             if self.engine.running:
                 if name == self.server_name:
                     self.speak(f"Already on {name}.")
@@ -1393,7 +1477,7 @@ def run_gui():
             return False
 
         def disconnect(self):
-            if not self.engine.running:
+            if not self.engine.running or self.test_only:
                 self.speak("Not connected.")
                 return
             self.restart_after_stop = None
@@ -1794,6 +1878,116 @@ def run_gui():
             self.write_toml({"RememberTransmissionState": on})
             self.speak("Remember transmission state " + ("on." if on else "off."))
 
+        # ---------- Monitor my audio and Test my microphone ----------
+        def monitor_now(self):
+            """(on, volume in percent, testing): from the engine while it runs,
+            else from ~/.barnard.toml."""
+            if self.engine.running and "monitor" in self.state:
+                return (bool(self.state.get("monitor")), int(self.state.get("monitor_volume", 100)),
+                        bool(self.state.get("mic_test")))
+            cfg = read_toml() or {}
+            try:
+                volume = float(toml_get(cfg, "monitorvolume", 1.0))
+            except (TypeError, ValueError):
+                volume = 1.0
+            if not 0 <= volume <= 1:
+                volume = 1.0
+            return bool(toml_get(cfg, "monitoraudio", False)), int(round(volume * 100)), False
+
+        def sync_monitor(self):
+            """The check boxes and the slider show what is on."""
+            on, volume, testing = self.monitor_now()
+            self.syncing = True
+            try:
+                if self.monitor_check.get_active() != on:
+                    self.monitor_check.set_active(on)
+                if self.test_check.get_active() != testing:
+                    self.test_check.set_active(testing)
+                if int(round(self.monitor_scale.get_value())) != volume:
+                    self.monitor_scale.set_value(volume)
+            finally:
+                self.syncing = False
+
+        def on_monitor_check(self):
+            if not self.syncing:
+                self.set_monitor(self.monitor_check.get_active())
+
+        def on_test_check(self):
+            if not self.syncing:
+                self.set_mic_test(self.test_check.get_active())
+
+        def on_monitor_scale(self):
+            if not self.syncing:
+                self.set_monitor_volume(int(round(self.monitor_scale.get_value())))
+
+        def toggle_monitor(self):
+            self.set_monitor(not self.monitor_now()[0])
+
+        def set_monitor(self, on):
+            """Monitor my audio on or off. The engine does it and says it while
+            it runs; else it is written to ~/.barnard.toml for the next
+            connection, and said here in the same words."""
+            if self.engine.running:
+                self.command("monitor on" if on else "monitor off")
+                return
+            cfg = read_toml()
+            if cfg is None:
+                self.speak("Sona Chat's settings file could not be read.")
+                self.sync_monitor()
+                return
+            values = {"MonitorAudio": True if on else None}
+            text = "Monitor my audio " + ("on" if on else "off")
+            output = str(toml_get(cfg, "outputdevice", "") or "")
+            key = output.strip() or "default"
+            if (on and not any(w in output.lower() for w in HEADPHONE_WORDS)
+                    and str(toml_get(cfg, "monitortipsaidfor", "") or "") != key):
+                # Said once for each output that may be speakers.
+                values["MonitorTipSaidFor"] = key
+                text += ". " + HEADPHONES_TIP
+            self.write_toml(values)
+            self.log_add(text + ".")
+            self.sync_monitor()
+
+        def monitor_volume(self, way):
+            if self.engine.running:
+                self.command("monitorvolume " + way)
+                return
+            volume = self.monitor_now()[1] + (10 if way == "up" else -10)
+            self.set_monitor_volume(volume)
+
+        def set_monitor_volume(self, percent):
+            percent = max(0, min(100, int(percent)))
+            if self.engine.running:
+                self.command(f"monitorvolume {percent}")    # the engine says it
+                return
+            self.write_toml({"MonitorVolume": None if percent == 100 else percent / 100.0})
+            self.log_add(f"Monitor volume {percent} percent.")
+            self.sync_monitor()
+
+        def toggle_mic_test(self):
+            self.set_mic_test(not self.monitor_now()[2])
+
+        def set_mic_test(self, on):
+            """Test my microphone: the engine tests it while connected; when
+            not connected, an engine of its own runs only the test
+            (-mic-test), and ends with it."""
+            if self.engine.running:
+                self.command("mictest on" if on else "mictest off")
+                return
+            if not on:
+                self.speak("Test my microphone is off.")
+                self.sync_monitor()
+                return
+            args = ["-mic-test"] + (["-no-save"] if self.private else [])
+            try:
+                self.engine.start(args)
+            except (RuntimeError, OSError) as e:
+                self.log_add(str(e))
+                self.sync_monitor()
+                return
+            self.test_only = True
+            self.update_status()
+
         def play_file(self):
             if not self.connected:
                 self.speak("Connect to a server first.")
@@ -1813,6 +2007,8 @@ def run_gui():
             self.speak(self.status_text())
 
         def status_text(self):
+            if self.test_only:
+                return "Not connected. Testing your microphone: you hear yourself, and nothing is sent."
             if not self.engine.running:
                 return "Not connected."
             st = self.state
@@ -1831,6 +2027,10 @@ def run_gui():
                 parts.append("muted")
             if st.get("recording"):
                 parts.append("recording")
+            if st.get("mic_test"):
+                parts.append("testing your microphone")
+            if st.get("monitor"):
+                parts.append("Monitor my audio on")
             if st.get("pm_name"):
                 parts.append(f"private messages to {st['pm_name']}")
             text = ", ".join(parts) + "."
@@ -2003,6 +2203,11 @@ def run_gui():
             svol.set_value(self.prefs["sound_volume"])
             add("Event sounds _volume, percent (they play on the speakers chosen above):", svol)
             ptt = check("_Push to talk: talk only while Control+T is held down", self.prefs["push_to_talk"])
+            mon_on, mon_volume, _ = self.monitor_now()
+            monitor = check("Monitor my audio: _hear yourself as the others hear you (headphones are best)", mon_on)
+            mvol = Gtk.SpinButton.new_with_range(0, 100, 10)
+            mvol.set_value(mon_volume)
+            add("Monitor volume, per_cent:", mvol)
             rformat = combo(RECORDING_FORMATS, str(toml_get(cfg, "recordingformat", "flac") or "flac"))
             add("Recording _format:", rformat)
             rdir = Gtk.Entry()
@@ -2090,12 +2295,18 @@ def run_gui():
                 self.prefs["sound_volume"] = int(svol.get_value())
                 self.command("soundvolume %d" % self.prefs["sound_volume"], quiet=True)
             self.prefs["push_to_talk"] = ptt.get_active()
+            if int(mvol.get_value()) != mon_volume:
+                self.set_monitor_volume(int(mvol.get_value()))
+            if monitor.get_active() != mon_on:
+                self.set_monitor(monitor.get_active())    # says on or off
             self.prefs["auto_connect"] = auto.get_active()
             self.save_prefs()
             if logs.get_active() != load_logging_pref():
                 save_logging_pref(logs.get_active())
             d.destroy()
-            if restart_needed:
+            if restart_needed and self.test_only:
+                self.speak("Saved. They are used the next time you connect or test your microphone.")
+            elif restart_needed:
                 q = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
                                       buttons=Gtk.ButtonsType.YES_NO,
                                       text="Some settings are used after reconnecting. Reconnect now?")
