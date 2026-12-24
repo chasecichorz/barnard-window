@@ -84,8 +84,9 @@ echo "Hidden display $DISPLAY"
 pw=$(readlink -f "$(command -v pipewire)")
 wp=$(readlink -f "$(command -v wireplumber)")
 export PIPEWIRE_RUNTIME_DIR=$T/run PULSE_RUNTIME_PATH=$T/run/pulse PULSE_SERVER=unix:$T/run/pulse/native
-export PIPEWIRE_CONFIG_DIR=$(dirname "$(dirname "$pw")")/share/pipewire
-export WIREPLUMBER_CONFIG_DIR=$(dirname "$(dirname "$wp")")/share/wireplumber
+PIPEWIRE_CONFIG_DIR=$(dirname "$(dirname "$pw")")/share/pipewire
+WIREPLUMBER_CONFIG_DIR=$(dirname "$(dirname "$wp")")/share/wireplumber
+export PIPEWIRE_CONFIG_DIR WIREPLUMBER_CONFIG_DIR
 export SONA_CHAT_ENGINE=$engine SONA_BARNARD_EXTRA_ARGS=-insecure
 export SONA_CHAT_SERVER=127.0.0.1:$port SONA_SAY_LOG=$T/said.txt
 export ATSPI_LAUNCHER=$tools/libexec/at-spi-bus-launcher
